@@ -14,6 +14,7 @@ import * as QRCode from 'qrcode';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Prisma, User } from '../../../generated/prisma/client';
 import { credentialTag, resetTokenFingerprint } from './auth-credentials';
+import { canonicalInvitationEmail } from './invitations/invitation-policy';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
@@ -32,10 +33,27 @@ export class AuthService {
     throw new ForbiddenException('L’inscription publique est fermée. Contactez le cabinet.');
   }
 
+  /**
+   * AUTH-02.6.1 (D-08) — account lookup for login.
+   * 1. Exact match first: unchanged behaviour for every existing account.
+   * 2. Otherwise the canonical identity lower(btrim(email)) — the rule used by invitations
+   *    (accounts created by invitation store the canonical address) — accepted ONLY if it designates
+   *    exactly one account. Ambiguity (impossible once "User_email_canonical_key" exists) → none.
+   */
+  private async findLoginUser(email: string) {
+    const exact = await this.prisma.user.findUnique({ where: { email } });
+    if (exact) return exact;
+    const canonical = canonicalInvitationEmail(email);
+    const matches = await this.prisma.$queryRaw<{ id: string }[]>(
+      Prisma.sql`SELECT "id" FROM "User" WHERE lower(btrim("email")) = ${canonical} LIMIT 2`,
+    );
+    return matches.length === 1
+      ? this.prisma.user.findUnique({ where: { id: matches[0].id } })
+      : null;
+  }
+
   async login(dto: LoginDto) {
-    const user = await this.prisma.user.findUnique({
-      where: { email: dto.email },
-    });
+    const user = await this.findLoginUser(dto.email);
 
     // Same bcrypt work for an unknown email; no account-status disclosure.
     const valid = await bcrypt.compare(dto.password, user?.passwordHash ?? '$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy');

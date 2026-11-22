@@ -146,6 +146,8 @@ model User {
 
   name String
 
+  // AUTH-02.6.1 : unicité canonique supplémentaire lower(btrim(email)), index SQL manuel
+  // "User_email_canonical_key" (migration 20261119020000), non représentable par Prisma.
   email String @unique
 
   passwordHash String
@@ -203,6 +205,162 @@ model User {
   imputationsProvisionCreees ImputationProvision[] @relation("ImputationProvisionCreatedBy")
 
   googleCalendarConnection GoogleCalendarConnection?
+
+  invitationAuthority InvitationAuthority? @relation("InvitationPrincipal")
+  invitationDelegations InvitationDelegation[] @relation("InvitationDelegate")
+  invitationDelegationsGranted InvitationDelegation[] @relation("InvitationGrantor")
+  invitationDelegationsRevoked InvitationDelegation[] @relation("InvitationRevoker")
+  userInvitationsCreated UserInvitation[] @relation("InvitationCreator")
+  userInvitationsRevoked UserInvitation[] @relation("InvitationRevokedBy")
+  userInvitationsAccepted UserInvitation[] @relation("InvitationActivatedUser")
+  invitationSecurityEvents InvitationSecurityEvent[] @relation("InvitationEventActor")
+  invitationSecuritySubjects InvitationSecurityEvent[] @relation("InvitationEventSubject")
+}
+
+// Specialized invitation authority; no role or capability is assigned by default.
+model InvitationAuthority {
+  id String @id @default("cabinet")
+  principalUserId String @unique
+  principal User @relation("InvitationPrincipal", fields: [principalUserId], references: [id], onDelete: Restrict)
+  version Int @default(1)
+  designatedAt DateTime @default(now())
+  designationReference String @db.VarChar(128)
+  updatedAt DateTime @updatedAt
+}
+
+model InvitationDelegation {
+  id String @id @default(cuid())
+  delegateUserId String
+  delegate User @relation("InvitationDelegate", fields: [delegateUserId], references: [id], onDelete: Restrict)
+  grantedById String
+  grantedBy User @relation("InvitationGrantor", fields: [grantedById], references: [id], onDelete: Restrict)
+  authorityVersion Int
+  assignableRoles Role[]
+  createdAt DateTime @default(now())
+  revokedAt DateTime?
+  revokedById String?
+  revokedBy User? @relation("InvitationRevoker", fields: [revokedById], references: [id], onDelete: Restrict)
+  securityEvents InvitationSecurityEvent[]
+  @@index([delegateUserId, revokedAt])
+  @@index([grantedById])
+  @@index([revokedById])
+}
+
+enum UserInvitationStatus {
+  PENDING
+  ACCEPTED
+  EXPIRED
+  REVOKED
+}
+
+model UserInvitation {
+  id String @id @default(cuid())
+  email String @db.VarChar(254)
+  emailCanonical String @db.VarChar(254)
+  role Role
+  createdById String
+  createdBy User @relation("InvitationCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  authorityVersion Int
+  tokenHash String @unique @db.VarChar(64)
+  provisionalPasswordHash String @db.VarChar(255)
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+  provisionalExpiresAt DateTime
+  status UserInvitationStatus @default(PENDING)
+  acceptedAt DateTime?
+  revokedAt DateTime?
+  revokedById String?
+  revokedBy User? @relation("InvitationRevokedBy", fields: [revokedById], references: [id], onDelete: Restrict)
+  activationAttempts Int @default(0)
+  activatedUserId String?
+  activatedUser User? @relation("InvitationActivatedUser", fields: [activatedUserId], references: [id], onDelete: Restrict)
+  updatedAt DateTime @updatedAt
+  securityEvents InvitationSecurityEvent[]
+  delivery InvitationDelivery?
+  // AUTH-02.6.1 : index partiel unique manuel "UserInvitation_one_pending_per_email"
+  // (emailCanonical) WHERE status = 'PENDING' (migration 20261119020000).
+  @@index([emailCanonical, status])
+  @@index([createdById, createdAt])
+  @@index([revokedById])
+  @@index([activatedUserId])
+  @@index([status, expiresAt])
+}
+
+enum InvitationSecurityAction {
+  PRINCIPAL_DESIGNATED
+  PRINCIPAL_TRANSFERRED
+  DELEGATION_GRANTED
+  DELEGATION_REVOKED
+  INVITATION_CREATED
+  INVITATION_RESENT
+  INVITATION_REVOKED
+  INVITATION_EXPIRED
+  INVITATION_ACCEPTED
+  ACTIVATION_REJECTED
+  USER_ROLE_CHANGED
+  USER_DEACTIVATED
+  USER_REACTIVATED
+}
+
+// Intentionally separate from the generic activity feed. No secrets/free-form metadata.
+model InvitationSecurityEvent {
+  id String @id @default(cuid())
+  action InvitationSecurityAction
+  actorUserId String?
+  actor User? @relation("InvitationEventActor", fields: [actorUserId], references: [id], onDelete: Restrict)
+  subjectUserId String?
+  subject User? @relation("InvitationEventSubject", fields: [subjectUserId], references: [id], onDelete: Restrict)
+  adminOperationReference String? @db.VarChar(128)
+  authorityVersion Int
+  invitationId String?
+  invitation UserInvitation? @relation(fields: [invitationId], references: [id], onDelete: Restrict)
+  delegationId String?
+  delegation InvitationDelegation? @relation(fields: [delegationId], references: [id], onDelete: Restrict)
+  // AUTH-02.3.4: structured before/after for USER_ROLE_CHANGED only (no free-form metadata).
+  previousRole Role?
+  newRole Role?
+  createdAt DateTime @default(now())
+  @@index([actorUserId, createdAt])
+  @@index([subjectUserId])
+  @@index([invitationId, createdAt])
+  @@index([delegationId])
+}
+
+enum InvitationDeliveryStatus {
+  PENDING
+  SUBMITTED
+  FAILED
+  UNKNOWN
+  EXPIRED
+}
+
+// AUTH-02.3.1 encrypted outbox. Temporary AES-256-GCM payload only; the key is
+// never stored in PostgreSQL. SUBMITTED means accepted by the provider, not delivered.
+model InvitationDelivery {
+  id String @id @default(cuid())
+  invitationId String @unique
+  invitation UserInvitation @relation(fields: [invitationId], references: [id], onDelete: Restrict)
+  deliveryKey String @unique @db.Uuid
+  status InvitationDeliveryStatus @default(PENDING)
+  attempts Int @default(0)
+  nextAttemptAt DateTime @default(now())
+  deadlineAt DateTime
+  payloadCiphertext Bytes?
+  payloadNonce Bytes?
+  payloadAuthTag Bytes?
+  keyVersion Int?
+  payloadPurgedAt DateTime?
+  leaseToken String? @db.Uuid
+  leaseExpiresAt DateTime?
+  providerMessageId String? @db.VarChar(255)
+  lastErrorCode String? @db.VarChar(64)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  submittedAt DateTime?
+  processedAt DateTime?
+  @@index([status, nextAttemptAt])
+  @@index([status, leaseExpiresAt])
+  @@index([status, deadlineAt])
 }
 
 model ContratUtilisateur {

@@ -8,6 +8,7 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { PrismaModule } from './prisma/prisma.module';
 import { AuthModule } from './modules/auth/auth.module';
+import { InvitationFoundationModule } from './modules/auth/invitations/invitation-foundation.module';
 import { UsersModule } from './modules/users/users.module';
 import { ClientsModule } from './modules/clients/clients.module';
 import { DossiersModule } from './modules/dossiers/dossiers.module';
@@ -27,6 +28,10 @@ import { GoogleCalendarModule } from './modules/google-calendar/google-calendar.
     SanctionsModule,
     PrismaModule,
     AuthModule,
+    // AUTH-02.6.5 — local activation (development database only). Routes /invitations and
+    // /invitation-delegations. No worker, no Brevo transport and no decryption in this module:
+    // emails are sent only by the separate worker process (INVITATION_DELIVERY_WORKER_ENABLED).
+    InvitationFoundationModule,
     UsersModule,
     ClientsModule,
     DossiersModule,
