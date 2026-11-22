@@ -1,5 +1,10 @@
+import { CreateDossierExpenseDto } from './dto/create-dossier-expense.dto';
 import {
     Body,
+    Headers,
+    Header,
+    DefaultValuePipe,
+    ParseBoolPipe,
     Controller,
     Delete,
     Get,
@@ -22,6 +27,7 @@ import {
 import {
     FinanceService,
 } from './finance.service';
+import { FinancePermissionService } from './finance-permission.service';
 
 import {
     FinanceAttachmentsService,
@@ -57,7 +63,13 @@ export class FinanceController {
 
         private readonly financeAttachmentsService:
             FinanceAttachmentsService,
+        private readonly financePermissions: FinancePermissionService,
     ) { }
+
+    @Get('permissions')
+    getPermissions(@CurrentUser() user: CurrentUserPayload) {
+        return this.financePermissions.getFinancePermissions(user.role);
+    }
 
     // ============================================================
     // DASHBOARD
@@ -192,6 +204,9 @@ export class FinanceController {
         @Query('dateFin')
         dateFin?:
             string,
+
+        @Query('categorie') categorie?: string,
+        @Query('avecTotaux', new DefaultValuePipe(false), ParseBoolPipe) avecTotaux?: boolean,
     ) {
         return this.financeService.findMouvements(
             user.role,
@@ -201,8 +216,26 @@ export class FinanceController {
                 type,
                 dateDebut,
                 dateFin,
+                categorie,
+                avecTotaux,
             },
         );
+    }
+
+    @Get('comptes-depenses')
+    @Header('Cache-Control', 'private, no-store')
+    listDossierExpenseAccounts(@CurrentUser() user: CurrentUserPayload) {
+        return this.financeService.listDossierExpenseAccounts(user.role);
+    }
+
+    @Post('dossiers/:dossierId/depenses')
+    createDossierExpense(
+        @Param('dossierId') dossierId: string,
+        @Body() dto: CreateDossierExpenseDto,
+        @CurrentUser() user: CurrentUserPayload,
+        @Headers('idempotency-key') requestKey?: string,
+    ) {
+        return this.financeService.createDossierExpense(dossierId, dto, user.id, user.role, requestKey);
     }
 
     @Post('mouvements')
@@ -230,7 +263,7 @@ export class FinanceController {
      * Génère une URL présignée permettant au navigateur
      * d'envoyer directement le fichier vers Cloudflare R2.
      *
-     * COMPTABLE uniquement.
+     * Selon FinancePermissionService.
      */
     @Post(
         'mouvements/:mouvementId/pieces-jointes/presign',
@@ -252,6 +285,7 @@ export class FinanceController {
             mouvementId,
             dto,
             user.role,
+            user.id,
         );
     }
 
@@ -263,6 +297,7 @@ export class FinanceController {
     @Get(
         'mouvements/:mouvementId/pieces-jointes',
     )
+    @Header('Cache-Control', 'private, no-store')
     findFinanceAttachments(
         @Param('mouvementId')
         mouvementId:
@@ -282,7 +317,7 @@ export class FinanceController {
      * Enregistre en base les métadonnées d'un fichier
      * déjà envoyé dans R2.
      *
-     * COMPTABLE uniquement.
+     * Selon FinancePermissionService.
      */
     @Post(
         'mouvements/:mouvementId/pieces-jointes',
@@ -316,6 +351,7 @@ export class FinanceController {
     @Get(
         'pieces-jointes/:id/view',
     )
+    @Header('Cache-Control', 'private, no-store')
     viewFinanceAttachment(
         @Param('id')
         id:
@@ -340,6 +376,7 @@ export class FinanceController {
     @Get(
         'pieces-jointes/:id/download',
     )
+    @Header('Cache-Control', 'private, no-store')
     downloadFinanceAttachment(
         @Param('id')
         id:
@@ -359,7 +396,7 @@ export class FinanceController {
     /**
      * Supprime le fichier R2 puis son entrée Prisma.
      *
-     * COMPTABLE uniquement.
+     * Selon FinancePermissionService.
      */
     @Delete(
         'pieces-jointes/:id',

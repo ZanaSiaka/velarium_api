@@ -1,59 +1,387 @@
 generator client {
   provider = "prisma-client"
-  output   = "../generated/prisma"
+
+  output = "../generated/prisma"
 }
 
 datasource db {
   provider = "postgresql"
 }
 
-model User {
-  id               String   @id @default(cuid())
-  name             String
-  email            String   @unique
-  passwordHash     String
-  role             Role     @default(COLLABORATEUR_ASSOCIE)
-  image            String?
-  twoFactorEnabled Boolean  @default(false)
-  twoFactorSecret  String?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
-  active           Boolean  @default(true)
+enum NaturePersonneSuivie {
+  PHYSIQUE
+  MORALE
+}
 
-  activityLogs          ActivityLog[]
-  documentsDeposes      Document[]             @relation("DocumentUploadedBy")
+enum QualificationSanction {
+  A_VERIFIER
+  CONFIRMEE
+  ECARTEE
+}
+
+enum EtatMesureSanction {
+  NON_DETERMINE
+  A_VENIR
+  EN_VIGUEUR
+  SUSPENDUE
+  EXPIREE
+  LEVEE
+  ANNULEE
+}
+
+enum ActionSanction {
+  CONFIRMER
+  ECARTER
+  REOUVRIR
+  MODIFIER_MESURE
+}
+
+model PersonneSuivie {
+  id String @id @default(cuid())
+  nature NaturePersonneSuivie
+  nom String
+  identifiantType String?
+  identifiantValeur String?
+  justificationIdentite String?
+  identiteVerifieeAt DateTime?
+  identiteVerifieeParId String?
+  identiteVerifieePar User? @relation("PersonneVerificateur", fields: [identiteVerifieeParId], references: [id], onDelete: Restrict)
+  clientId String? @unique
+  client Client? @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  createdById String
+  createdBy User @relation("PersonneAuteur", fields: [createdById], references: [id], onDelete: Restrict)
+  version Int @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  dossiers DossierPersonne[]
+  signalements SignalementSanction[]
+  historique SanctionHistorique[]
+  @@index([nom, id])
+}
+
+model DossierPersonne {
+  id String @id @default(cuid())
+  personneId String
+  personne PersonneSuivie @relation(fields: [personneId], references: [id], onDelete: Restrict)
+  dossierId String
+  dossier Dossier @relation(fields: [dossierId], references: [id], onDelete: Restrict)
+  qualite String
+  createdById String
+  createdBy User @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now())
+  @@unique([dossierId, personneId, qualite])
+  @@index([personneId, createdAt])
+}
+
+model SignalementSanction {
+  id String @id @default(cuid())
+  personneId String
+  personne PersonneSuivie @relation(fields: [personneId], references: [id], onDelete: Restrict)
+  qualification QualificationSanction @default(A_VERIFIER)
+  etatMesure EtatMesureSanction @default(NON_DETERMINE)
+  type String
+  source String
+  sourceUrl String?
+  autorite String?
+  referenceDecision String?
+  description String
+  dateDecision DateTime? @db.Date
+  dateDecisionApplicable Boolean @default(true)
+  motifDateDecisionAbsente String?
+  dateDebut DateTime? @db.Date
+  dateFin DateTime? @db.Date
+  createdById String
+  createdBy User @relation("SanctionAuteur", fields: [createdById], references: [id], onDelete: Restrict)
+  verifiedById String?
+  verifiedBy User? @relation("SanctionVerificateur", fields: [verifiedById], references: [id], onDelete: Restrict)
+  verifiedAt DateTime?
+  justificatifId String?
+  justificatif SanctionPiece? @relation("SanctionJustificatif", fields: [justificatifId, id], references: [id, signalementId], onDelete: Restrict, onUpdate: NoAction)
+  version Int @default(1)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  pieces SanctionPiece[]
+  historique SanctionHistorique[]
+  @@index([personneId, createdAt, id])
+  @@index([qualification, etatMesure])
+}
+
+model SanctionHistorique {
+  id String @id @default(cuid())
+  personneId String
+  personne PersonneSuivie @relation(fields: [personneId], references: [id], onDelete: Restrict)
+  signalementId String?
+  signalement SignalementSanction? @relation(fields: [signalementId], references: [id], onDelete: Restrict)
+  userId String
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+  action String
+  motif String
+  version Int
+  snapshot Json
+  createdAt DateTime @default(now())
+  @@index([signalementId, createdAt, id])
+  @@index([personneId, createdAt, id])
+}
+
+model SanctionPiece {
+  id String @id @default(cuid())
+  signalementId String
+  signalement SignalementSanction @relation(fields: [signalementId], references: [id], onDelete: Restrict)
+  justifie SignalementSanction[] @relation("SanctionJustificatif")
+  storageKey String @unique
+  mimeType String
+  taille Int
+  sha256 String
+  referenceSource String
+  uploadedById String
+  uploadedBy User @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now())
+  @@index([signalementId, createdAt, id])
+  @@unique([id, signalementId])
+}
+
+
+model User {
+  id String @id @default(cuid())
+
+  name String
+
+  // AUTH-02.6.1 : unicité canonique supplémentaire lower(btrim(email)), index SQL manuel
+  // "User_email_canonical_key" (migration 20261119020000), non représentable par Prisma.
+  email String @unique
+
+  passwordHash String
+
+  role Role @default(COLLABORATEUR_ASSOCIE)
+
+  image String?
+
+  twoFactorEnabled Boolean @default(false)
+
+  twoFactorSecret String?
+
+  createdAt DateTime @default(now())
+
+  updatedAt DateTime @updatedAt
+
+  active Boolean @default(true)
+
+  clientImports ClientImport[]
+
+  personnesSuiviesCreees PersonneSuivie[] @relation("PersonneAuteur")
+  personnesIdentifiees PersonneSuivie[] @relation("PersonneVerificateur")
+  sanctionsCreees SignalementSanction[] @relation("SanctionAuteur")
+  sanctionsVerifiees SignalementSanction[] @relation("SanctionVerificateur")
+  sanctionsHistoriques SanctionHistorique[]
+  sanctionsPieces SanctionPiece[]
+  liensPersonnes DossierPersonne[]
+
+  activityLogs ActivityLog[]
+
+  documentsDeposes Document[] @relation("DocumentUploadedBy")
+
   documentConsultations DocumentConsultation[]
-  dossiersResponsable   Dossier[]              @relation("DossierAvocatResponsable")
+
+  dossiersResponsable Dossier[] @relation("DossierAvocatResponsable")
+
   dossierCollaborations DossierCollaborateur[]
-  evenementsCrees       Evenement[]            @relation("EvenementCreatedBy")
-  tachesAssignees       Tache[]                @relation("TachesAssignees")
-  tachesCreees          Tache[]                @relation("TachesCreees")
-  contrats              ContratUtilisateur[]   @relation("UserContrats")
-  pieces                PieceUtilisateur[]     @relation("UserPieces")
-  mouvementsFinance     MouvementFinance[]
-  piecesJointesFinance  PieceJointeFinance[]   @relation("FinancePieceUploadedBy")
+
+  evenementsCrees Evenement[] @relation("EvenementCreatedBy")
+
+  tachesAssignees Tache[] @relation("TachesAssignees")
+
+  tachesCreees Tache[] @relation("TachesCreees")
+
+  contrats ContratUtilisateur[] @relation("UserContrats")
+
+  pieces PieceUtilisateur[] @relation("UserPieces")
+
+  mouvementsFinance MouvementFinance[]
+
+  piecesJointesFinance PieceJointeFinance[] @relation("FinancePieceUploadedBy")
 
   recusEncaissementCrees RecuEncaissement[] @relation("RecuCreatedBy")
 
   imputationsProvisionCreees ImputationProvision[] @relation("ImputationProvisionCreatedBy")
+
+  googleCalendarConnection GoogleCalendarConnection?
+
+  invitationAuthority InvitationAuthority? @relation("InvitationPrincipal")
+  invitationDelegations InvitationDelegation[] @relation("InvitationDelegate")
+  invitationDelegationsGranted InvitationDelegation[] @relation("InvitationGrantor")
+  invitationDelegationsRevoked InvitationDelegation[] @relation("InvitationRevoker")
+  userInvitationsCreated UserInvitation[] @relation("InvitationCreator")
+  userInvitationsRevoked UserInvitation[] @relation("InvitationRevokedBy")
+  userInvitationsAccepted UserInvitation[] @relation("InvitationActivatedUser")
+  invitationSecurityEvents InvitationSecurityEvent[] @relation("InvitationEventActor")
+  invitationSecuritySubjects InvitationSecurityEvent[] @relation("InvitationEventSubject")
+}
+
+// Specialized invitation authority; no role or capability is assigned by default.
+model InvitationAuthority {
+  id String @id @default("cabinet")
+  principalUserId String @unique
+  principal User @relation("InvitationPrincipal", fields: [principalUserId], references: [id], onDelete: Restrict)
+  version Int @default(1)
+  designatedAt DateTime @default(now())
+  designationReference String @db.VarChar(128)
+  updatedAt DateTime @updatedAt
+}
+
+model InvitationDelegation {
+  id String @id @default(cuid())
+  delegateUserId String
+  delegate User @relation("InvitationDelegate", fields: [delegateUserId], references: [id], onDelete: Restrict)
+  grantedById String
+  grantedBy User @relation("InvitationGrantor", fields: [grantedById], references: [id], onDelete: Restrict)
+  authorityVersion Int
+  assignableRoles Role[]
+  createdAt DateTime @default(now())
+  revokedAt DateTime?
+  revokedById String?
+  revokedBy User? @relation("InvitationRevoker", fields: [revokedById], references: [id], onDelete: Restrict)
+  securityEvents InvitationSecurityEvent[]
+  @@index([delegateUserId, revokedAt])
+  @@index([grantedById])
+  @@index([revokedById])
+}
+
+enum UserInvitationStatus {
+  PENDING
+  ACCEPTED
+  EXPIRED
+  REVOKED
+}
+
+model UserInvitation {
+  id String @id @default(cuid())
+  email String @db.VarChar(254)
+  emailCanonical String @db.VarChar(254)
+  role Role
+  createdById String
+  createdBy User @relation("InvitationCreator", fields: [createdById], references: [id], onDelete: Restrict)
+  authorityVersion Int
+  tokenHash String @unique @db.VarChar(64)
+  provisionalPasswordHash String @db.VarChar(255)
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+  provisionalExpiresAt DateTime
+  status UserInvitationStatus @default(PENDING)
+  acceptedAt DateTime?
+  revokedAt DateTime?
+  revokedById String?
+  revokedBy User? @relation("InvitationRevokedBy", fields: [revokedById], references: [id], onDelete: Restrict)
+  activationAttempts Int @default(0)
+  activatedUserId String?
+  activatedUser User? @relation("InvitationActivatedUser", fields: [activatedUserId], references: [id], onDelete: Restrict)
+  updatedAt DateTime @updatedAt
+  securityEvents InvitationSecurityEvent[]
+  delivery InvitationDelivery?
+  // AUTH-02.6.1 : index partiel unique manuel "UserInvitation_one_pending_per_email"
+  // (emailCanonical) WHERE status = 'PENDING' (migration 20261119020000).
+  @@index([emailCanonical, status])
+  @@index([createdById, createdAt])
+  @@index([revokedById])
+  @@index([activatedUserId])
+  @@index([status, expiresAt])
+}
+
+enum InvitationSecurityAction {
+  PRINCIPAL_DESIGNATED
+  PRINCIPAL_TRANSFERRED
+  DELEGATION_GRANTED
+  DELEGATION_REVOKED
+  INVITATION_CREATED
+  INVITATION_RESENT
+  INVITATION_REVOKED
+  INVITATION_EXPIRED
+  INVITATION_ACCEPTED
+  ACTIVATION_REJECTED
+  USER_ROLE_CHANGED
+  USER_DEACTIVATED
+  USER_REACTIVATED
+}
+
+// Intentionally separate from the generic activity feed. No secrets/free-form metadata.
+model InvitationSecurityEvent {
+  id String @id @default(cuid())
+  action InvitationSecurityAction
+  actorUserId String?
+  actor User? @relation("InvitationEventActor", fields: [actorUserId], references: [id], onDelete: Restrict)
+  subjectUserId String?
+  subject User? @relation("InvitationEventSubject", fields: [subjectUserId], references: [id], onDelete: Restrict)
+  adminOperationReference String? @db.VarChar(128)
+  authorityVersion Int
+  invitationId String?
+  invitation UserInvitation? @relation(fields: [invitationId], references: [id], onDelete: Restrict)
+  delegationId String?
+  delegation InvitationDelegation? @relation(fields: [delegationId], references: [id], onDelete: Restrict)
+  // AUTH-02.3.4: structured before/after for USER_ROLE_CHANGED only (no free-form metadata).
+  previousRole Role?
+  newRole Role?
+  createdAt DateTime @default(now())
+  @@index([actorUserId, createdAt])
+  @@index([subjectUserId])
+  @@index([invitationId, createdAt])
+  @@index([delegationId])
+}
+
+enum InvitationDeliveryStatus {
+  PENDING
+  SUBMITTED
+  FAILED
+  UNKNOWN
+  EXPIRED
+}
+
+// AUTH-02.3.1 encrypted outbox. Temporary AES-256-GCM payload only; the key is
+// never stored in PostgreSQL. SUBMITTED means accepted by the provider, not delivered.
+model InvitationDelivery {
+  id String @id @default(cuid())
+  invitationId String @unique
+  invitation UserInvitation @relation(fields: [invitationId], references: [id], onDelete: Restrict)
+  deliveryKey String @unique @db.Uuid
+  status InvitationDeliveryStatus @default(PENDING)
+  attempts Int @default(0)
+  nextAttemptAt DateTime @default(now())
+  deadlineAt DateTime
+  payloadCiphertext Bytes?
+  payloadNonce Bytes?
+  payloadAuthTag Bytes?
+  keyVersion Int?
+  payloadPurgedAt DateTime?
+  leaseToken String? @db.Uuid
+  leaseExpiresAt DateTime?
+  providerMessageId String? @db.VarChar(255)
+  lastErrorCode String? @db.VarChar(64)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  submittedAt DateTime?
+  processedAt DateTime?
+  @@index([status, nextAttemptAt])
+  @@index([status, leaseExpiresAt])
+  @@index([status, deadlineAt])
 }
 
 model ContratUtilisateur {
   id String @id @default(cuid())
 
   userId String
-  user   User   @relation("UserContrats", fields: [userId], references: [id], onDelete: Cascade)
+
+  user User @relation("UserContrats", fields: [userId], references: [id], onDelete: Cascade)
 
   type TypeContrat
 
   dateDebut DateTime
-  dateFin   DateTime?
+
+  dateFin DateTime?
 
   poste String?
 
   actif Boolean @default(true)
 
   createdAt DateTime @default(now())
+
   updatedAt DateTime @updatedAt
 
   pieces PieceUtilisateur[]
@@ -65,19 +393,23 @@ model PieceUtilisateur {
   id String @id @default(cuid())
 
   userId String
-  user   User   @relation("UserPieces", fields: [userId], references: [id], onDelete: Cascade)
+
+  user User @relation("UserPieces", fields: [userId], references: [id], onDelete: Cascade)
 
   contratId String?
-  contrat   ContratUtilisateur? @relation(fields: [contratId], references: [id], onDelete: SetNull)
+
+  contrat ContratUtilisateur? @relation(fields: [contratId], references: [id], onDelete: SetNull)
 
   type TypePieceUtilisateur
 
   nom String
+
   url String
 
   dateExpiration DateTime?
 
   createdAt DateTime @default(now())
+
   updatedAt DateTime @updatedAt
 
   @@index([userId])
@@ -85,67 +417,144 @@ model PieceUtilisateur {
 }
 
 model PasswordResetToken {
-  id         String   @id @default(cuid())
+  id String @id @default(cuid())
+
   identifier String
-  token      String   @unique
-  expires    DateTime
+
+  token String @unique
+
+  expires DateTime
 
   @@unique([identifier, token])
 }
 
 model Client {
-  id        String     @id @default(cuid())
-  type      ClientType @default(PARTICULIER)
-  nom       String
-  email     String?
+  id String @id @default(cuid())
+
+  type ClientType @default(PARTICULIER)
+
+  nom String
+
+  email String?
+
   telephone String?
-  adresse   String?
-  notes     String?
-  createdAt DateTime   @default(now())
-  updatedAt DateTime   @updatedAt
-  dossiers  Dossier[]
-  factures  Facture[]
+
+  adresse String?
+
+  numeroContribuable String?
+
+  notes String?
+
+  createdAt DateTime @default(now())
+
+  updatedAt DateTime @updatedAt
+
+  importIdentities ClientImportIdentity[]
+
+  personneSuivie PersonneSuivie?
+
+  dossiers Dossier[]
+
+  factures Facture[]
+}
+
+// Confirmation ledger only: previews never write to the database.
+model ClientImport {
+  id String @id
+  ownerId String
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  fileHash String @unique
+  report Json
+  createdAt DateTime @default(now())
+
+  @@index([ownerId, createdAt])
+}
+
+// Hashes of normalized business identities; concurrent imports cannot claim the same identity.
+model ClientImportIdentity {
+  key String @id
+  clientId String
+  client Client @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  createdAt DateTime @default(now())
+
+  @@index([clientId])
 }
 
 model Dossier {
-  id                    String                 @id @default(cuid())
-  reference             String                 @unique
-  type                  String?
-  statut                DossierStatut          @default(EN_COURS)
-  clientId              String
-  avocatResponsableId   String
-  juridiction           String?
-  partieAdverse         String?
-  dateOuverture         DateTime               @default(now())
-  dateCloture           DateTime?
-  createdAt             DateTime               @default(now())
-  updatedAt             DateTime               @updatedAt
-  archive               Boolean                @default(false)
-  archivedAt            DateTime?
-  avocatClientEmail     String?
-  avocatClientNom       String?
+  id String @id @default(cuid())
+
+  reference String @unique
+
+  type String?
+
+  statut DossierStatut @default(EN_COURS)
+
+  clientId String
+
+  avocatResponsableId String
+
+  juridiction String?
+
+  partieAdverse String?
+
+  dateOuverture DateTime @default(now())
+
+  dateCloture DateTime?
+
+  createdAt DateTime @default(now())
+
+  updatedAt DateTime @updatedAt
+
+  archive Boolean @default(false)
+
+  archivedAt DateTime?
+
+  avocatClientEmail String?
+
+  avocatClientNom String?
+
   avocatClientTelephone String?
-  declarationSoupcon    String?
-  kycSoupcon            Boolean                @default(false)
-  natureAffaire         String?
-  typeDossier           String?
-  activityLogs          ActivityLog[]
+
+  declarationSoupcon String?
+
+  kycSoupcon Boolean @default(false)
+
+  natureAffaire String?
+
+  typeDossier String?
+
+  activityLogs ActivityLog[]
+
+  personnesSuivies DossierPersonne[]
+
   conventionsHonoraires ConventionHonoraires[]
-  documents             Document[]
-  avocatResponsable     User                   @relation("DossierAvocatResponsable", fields: [avocatResponsableId], references: [id])
-  client                Client                 @relation(fields: [clientId], references: [id])
-  collaborateurs        DossierCollaborateur[]
-  evenements            Evenement[]
-  factures              Facture[]
-  provisions            Provision[]
-  taches                Tache[]
-  mouvementsFinance     MouvementFinance[]
-  fraisOuverture        FraisOuvertureDossier?
-  recusEncaissement     RecuEncaissement[]
+
+  documents Document[]
+
+  avocatResponsable User @relation("DossierAvocatResponsable", fields: [avocatResponsableId], references: [id])
+
+  client Client @relation(fields: [clientId], references: [id])
+
+  collaborateurs DossierCollaborateur[]
+
+  evenements Evenement[]
+
+  factures Facture[]
+
+  provisions Provision[]
+
+  taches Tache[]
+
+  mouvementsFinance MouvementFinance[]
+
+  fraisOuverture FraisOuvertureDossier?
+
+  recusEncaissement RecuEncaissement[]
 }
 
 model FraisOuvertureDossier {
-  id        String @id @default(cuid())
+  id String @id @default(cuid())
+
   dossierId String @unique
 
   montant Decimal @db.Decimal(14, 2)
@@ -154,15 +563,18 @@ model FraisOuvertureDossier {
 
   datePaiement DateTime?
 
-  mouvementFinanceId String?           @unique
-  mouvementFinance   MouvementFinance? @relation("FraisOuvertureMouvementFinance", fields: [mouvementFinanceId], references: [id], onDelete: SetNull)
+  mouvementFinanceId String? @unique
 
-  factureId String?  @unique
-  facture   Facture? @relation("FraisOuvertureFacture", fields: [factureId], references: [id], onDelete: SetNull)
+  mouvementFinance MouvementFinance? @relation("FraisOuvertureMouvementFinance", fields: [mouvementFinanceId], references: [id], onDelete: SetNull)
+
+  factureId String? @unique
+
+  facture Facture? @relation("FraisOuvertureFacture", fields: [factureId], references: [id], onDelete: SetNull)
 
   dossier Dossier @relation(fields: [dossierId], references: [id], onDelete: Cascade)
 
   createdAt DateTime @default(now())
+
   updatedAt DateTime @updatedAt
 
   @@index([statut])
@@ -170,91 +582,210 @@ model FraisOuvertureDossier {
 }
 
 model DossierCollaborateur {
-  id        String   @id @default(cuid())
+  id String @id @default(cuid())
+
   dossierId String
-  userId    String
+
+  userId String
+
   createdAt DateTime @default(now())
-  dossier   Dossier  @relation(fields: [dossierId], references: [id], onDelete: Cascade)
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  dossier Dossier @relation(fields: [dossierId], references: [id], onDelete: Cascade)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@unique([dossierId, userId])
 }
 
 model Evenement {
-  id          String        @id @default(cuid())
-  title       String
+  id String @id @default(cuid())
+
+  title String
+
   description String?
-  start       DateTime
-  end         DateTime?
-  color       String?
-  eventType   EvenementType @default(AUTRE)
-  location    String?
-  dossierId   String?
+
+  start DateTime
+
+  end DateTime?
+
+  color String?
+
+  eventType EvenementType @default(AUTRE)
+
+  location String?
+
+  dossierId String?
+
   createdById String
-  createdAt   DateTime      @default(now())
-  updatedAt   DateTime      @updatedAt
-  createdBy   User          @relation("EvenementCreatedBy", fields: [createdById], references: [id])
-  dossier     Dossier?      @relation(fields: [dossierId], references: [id])
+
+  createdAt DateTime @default(now())
+
+  updatedAt DateTime @updatedAt
+
+  createdBy User @relation("EvenementCreatedBy", fields: [createdById], references: [id])
+
+  dossier Dossier? @relation(fields: [dossierId], references: [id])
+}
+
+model GoogleCalendarConnection {
+  id String @id @default(cuid())
+
+  userId String @unique
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  googleAccountId String?
+  googleEmail     String?
+
+  calendarId String @default("primary")
+
+  refreshTokenEncrypted String
+
+  scope String?
+
+  syncToken String?
+
+  status GoogleCalendarConnectionStatus @default(CONNECTED)
+
+  lastSyncAt     DateTime?
+  lastFullSyncAt DateTime?
+  lastSyncError  String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  events GoogleCalendarEvent[]
+
+  @@index([userId])
+}
+
+model GoogleCalendarEvent {
+  id String @id @default(cuid())
+
+  connectionId String
+
+  connection GoogleCalendarConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+
+  googleEventId    String
+  googleCalendarId String
+
+  title       String?
+  description String?
+  location    String?
+
+  startAt DateTime?
+  endAt   DateTime?
+
+  startDate DateTime? @db.Date
+  endDate   DateTime? @db.Date
+
+  isAllDay Boolean @default(false)
+
+  status    String?
+  eventType String?
+
+  htmlLink    String?
+  hangoutLink String?
+
+  organizerEmail String?
+  creatorEmail   String?
+
+  recurringEventId String?
+
+  recurrence String[] @default([])
+
+  attendees Json?
+
+  etag String?
+
+  googleCreatedAt DateTime?
+  googleUpdatedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([connectionId, googleEventId])
+  @@index([connectionId])
+  @@index([connectionId, startAt])
+  @@index([connectionId, startDate])
+  @@index([googleEventId])
 }
 
 model ConventionHonoraires {
-  id                 String   @id @default(cuid())
-  dossierId          String
+  id String @id @default(cuid())
+
+  dossierId String
+
   montantForfaitaire Decimal? @db.Decimal(14, 2)
-  tauxHoraire        Decimal? @db.Decimal(14, 2)
-  conditions         String?
-  createdAt          DateTime @default(now())
-  updatedAt          DateTime @updatedAt
-  dossier            Dossier  @relation(fields: [dossierId], references: [id], onDelete: Cascade)
+
+  tauxHoraire Decimal? @db.Decimal(14, 2)
+
+  conditions String?
+
+  createdAt DateTime @default(now())
+
+  updatedAt DateTime @updatedAt
+
+  dossier Dossier @relation(fields: [dossierId], references: [id], onDelete: Cascade)
 }
 
 model Facture {
-  id     String @id @default(cuid())
+  id String @id @default(cuid())
+
   numero String @unique
 
   statut FactureStatut @default(BROUILLON)
 
   dossierId String
-  clientId  String
 
-  // Source obligatoire de la facture.
-  // Toutes les anciennes factures étant déjà liées à un dossier,
-  // DOSSIER est un défaut cohérent.
+  clientId String
+
   source SourceFacture @default(DOSSIER)
 
-  // Utilisé principalement lorsque source = AUTRE
   sourceLibelle String?
 
   dateEmission DateTime @default(now())
+
   dateEcheance DateTime
 
-  montantHT  Decimal @db.Decimal(14, 2)
-  tauxTVA    Decimal @default(18) @db.Decimal(5, 2)
+  montantHT Decimal @db.Decimal(14, 2)
+
+  tauxTVA Decimal @default(18) @db.Decimal(5, 2)
+
   montantTVA Decimal @db.Decimal(14, 2)
+
   montantTTC Decimal @db.Decimal(14, 2)
 
+  note String?
+
   mentionRCCM String?
-  mentionNCC  String?
+
+  mentionNCC String?
 
   createdAt DateTime @default(now())
+
   updatedAt DateTime @updatedAt
 
   client Client @relation(fields: [clientId], references: [id])
 
   dossier Dossier @relation(fields: [dossierId], references: [id])
 
-  lignes     LigneFacture[]
-  paiements  Paiement[]
+  lignes LigneFacture[]
+
+  paiements Paiement[]
+
   provisions Provision[]
 
   fraisOuvertureDossier FraisOuvertureDossier? @relation("FraisOuvertureFacture")
-  imputationsProvision  ImputationProvision[]
+
+  imputationsProvision ImputationProvision[]
 
   @@index([source])
 }
 
 model LigneFacture {
-  id        String @id @default(cuid())
+  id String @id @default(cuid())
+
   factureId String
 
   type TypeLigneFacture @default(AUTRE)
@@ -273,7 +804,8 @@ model LigneFacture {
 }
 
 model Paiement {
-  id        String @id @default(cuid())
+  id String @id @default(cuid())
+
   factureId String
 
   montant Decimal @db.Decimal(14, 2)
@@ -281,9 +813,9 @@ model Paiement {
   datePaiement DateTime @default(now())
 
   moyenPaiement String?
-  note          String?
 
-  // Un paiement réel correspond à un seul mouvement Finance
+  note String?
+
   mouvementFinanceId String? @unique
 
   createdAt DateTime @default(now())
@@ -355,58 +887,97 @@ model ImputationProvision {
 }
 
 model Document {
-  id            String                 @id @default(cuid())
-  nom           String
-  dossierId     String
-  storageKey    String
-  url           String?
-  taille        Int?
-  type          String?
-  visibilite    DocumentVisibilite     @default(INTERNE)
-  uploadedById  String
-  createdAt     DateTime               @default(now())
-  dossier       Dossier                @relation(fields: [dossierId], references: [id], onDelete: Cascade)
-  uploadedBy    User                   @relation("DocumentUploadedBy", fields: [uploadedById], references: [id])
+  id String @id @default(cuid())
+
+  nom String
+
+  dossierId String
+
+  storageKey String
+
+  url String?
+
+  taille Int?
+
+  type String?
+
+  visibilite DocumentVisibilite @default(INTERNE)
+
+  uploadedById String
+
+  createdAt DateTime @default(now())
+
+  dossier Dossier @relation(fields: [dossierId], references: [id], onDelete: Cascade)
+
+  uploadedBy User @relation("DocumentUploadedBy", fields: [uploadedById], references: [id])
+
   consultations DocumentConsultation[]
 }
 
 model DocumentConsultation {
-  id          String   @id @default(cuid())
-  documentId  String
-  userId      String
+  id String @id @default(cuid())
+
+  documentId String
+
+  userId String
+
   consultedAt DateTime @default(now())
-  document    Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
-  user        User     @relation(fields: [userId], references: [id])
+
+  document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  user User @relation(fields: [userId], references: [id])
 }
 
 model ActivityLog {
-  id         String   @id @default(cuid())
-  userId     String
-  action     String
+  id String @id @default(cuid())
+
+  userId String
+
+  action String
+
   entityType String
-  entityId   String
-  metadata   Json?
-  dossierId  String?
-  createdAt  DateTime @default(now())
-  dossier    Dossier? @relation(fields: [dossierId], references: [id])
-  user       User     @relation(fields: [userId], references: [id])
+
+  entityId String
+
+  metadata Json?
+
+  dossierId String?
+
+  createdAt DateTime @default(now())
+
+  dossier Dossier? @relation(fields: [dossierId], references: [id])
+
+  user User @relation(fields: [userId], references: [id])
 }
 
 model Tache {
-  id           String        @id @default(cuid())
-  titre        String
-  description  String?
-  statut       TacheStatut   @default(A_FAIRE)
-  priorite     TachePriorite @default(NORMALE)
+  id String @id @default(cuid())
+
+  titre String
+
+  description String?
+
+  statut TacheStatut @default(A_FAIRE)
+
+  priorite TachePriorite @default(NORMALE)
+
   dateEcheance DateTime?
-  createurId   String
-  assigneAId   String
-  dossierId    String?
-  createdAt    DateTime      @default(now())
-  updatedAt    DateTime      @updatedAt
-  assigneA     User          @relation("TachesAssignees", fields: [assigneAId], references: [id])
-  createur     User          @relation("TachesCreees", fields: [createurId], references: [id])
-  dossier      Dossier?      @relation(fields: [dossierId], references: [id])
+
+  createurId String
+
+  assigneAId String
+
+  dossierId String?
+
+  createdAt DateTime @default(now())
+
+  updatedAt DateTime @updatedAt
+
+  assigneA User @relation("TachesAssignees", fields: [assigneAId], references: [id])
+
+  createur User @relation("TachesCreees", fields: [createurId], references: [id])
+
+  dossier Dossier? @relation(fields: [dossierId], references: [id])
 
   @@index([assigneAId])
   @@index([createurId])
@@ -416,27 +987,32 @@ model Tache {
 }
 
 model Caisse {
-  id     String     @id @default(cuid())
-  nom    String
-  type   TypeCaisse
-  devise String     @default("XOF")
+  id String @id @default(cuid())
+
+  nom String
+
+  type TypeCaisse
+
+  devise String @default("XOF")
 
   soldeInitial Decimal @default(0) @db.Decimal(15, 2)
 
-  // Informations du compte
   institution String?
-  identifiant String?
-  titulaire   String?
 
-  // Moyens utilisables sur ce compte
+  identifiant String?
+
+  titulaire String?
+
   moyensOperation MoyenOperationCompte[] @default([])
 
   active Boolean @default(true)
 
   createdAt DateTime @default(now())
+
   updatedAt DateTime @updatedAt
 
-  mouvements         MouvementFinance[] @relation("CaisseMouvements")
+  mouvements MouvementFinance[] @relation("CaisseMouvements")
+
   transfertsEntrants MouvementFinance[] @relation("CaisseDestination")
 }
 
@@ -557,16 +1133,21 @@ model RecuEncaissement {
 model PieceJointeFinance {
   id String @id @default(cuid())
 
-  nom        String
-  storageKey String  @unique
-  taille     Int?
-  type       String?
+  nom String
+
+  storageKey String @unique
+
+  taille Int?
+
+  type String?
 
   mouvementId String
-  mouvement   MouvementFinance @relation(fields: [mouvementId], references: [id], onDelete: Cascade)
+
+  mouvement MouvementFinance @relation(fields: [mouvementId], references: [id], onDelete: Cascade)
 
   uploadedById String
-  uploadedBy   User   @relation("FinancePieceUploadedBy", fields: [uploadedById], references: [id])
+
+  uploadedBy User @relation("FinancePieceUploadedBy", fields: [uploadedById], references: [id])
 
   createdAt DateTime @default(now())
 
@@ -574,172 +1155,259 @@ model PieceJointeFinance {
   @@index([uploadedById])
 }
 
+enum GoogleCalendarConnectionStatus {
+  CONNECTED
+  ERROR
+}
+
 enum Role {
   AVOCAT
+
   COLLABORATEUR_ASSOCIE
+
   AVOCAT_STAGIAIRE
+
   JURISTE
+
   ARCHIVISTE
+
   SECRETARIAT
+
   COMPTABLE
 }
 
 enum ClientType {
   PARTICULIER
+
   ENTREPRISE
 }
 
 enum DossierStatut {
   EN_COURS
+
   EN_ATTENTE
+
   CLOTURE
 }
 
 enum EvenementType {
   AUDIENCE
+
   DELAI
+
   DEPOT
+
   RENDEZ_VOUS
+
   AUTRE
 }
 
 enum FactureStatut {
   BROUILLON
+
   ENVOYEE
+
   PARTIELLEMENT_PAYEE
+
   PAYEE
+
   EN_RETARD
 }
 
 enum DocumentVisibilite {
   INTERNE
+
   VISIBLE_CLIENT
 }
 
 enum TacheStatut {
   A_FAIRE
+
   EN_COURS
+
   TERMINEE
+
   ANNULEE
 }
 
 enum TachePriorite {
   BASSE
+
   NORMALE
+
   HAUTE
+
   URGENTE
 }
 
 enum TypeContrat {
   CDI
+
   CDD
+
   STAGE
+
   ALTERNANCE
+
   FREELANCE
+
   PRESTATION
+
   AUTRE
 }
 
 enum TypePieceUtilisateur {
   CNI
+
   PASSEPORT
+
   CONTRAT
+
   DIPLOME
+
   ATTESTATION
+
   CV
+
   PHOTO
+
   AUTRE
 }
 
 enum TypeCaisse {
   BANCAIRE
+
   EPARGNE
+
   CARTE_BANCAIRE
+
   MOBILE_MONEY
+
   ESPECES
+
   AUTRE
 }
 
 enum MoyenOperationCompte {
   VIREMENT
+
   CHEQUE
 
   ORANGE_MONEY
+
   WAVE
+
   MTN_MONEY
+
   MOOV_MONEY
 
   PAIEMENT_CARTE
 
   ESPECES
 
-  // TEMPORAIRE : anciennes valeurs
-  // On les supprimera après migration des données existantes.
   CARTE
+
   MOBILE_MONEY
 }
 
 enum TypeMouvementFinance {
   ENTREE
+
   SORTIE
+
   TRANSFERT
 }
 
 enum StatutFraisOuverture {
   A_PAYER
+
   PAYE
 
-  // TEMPORAIRE
   A_FACTURER
+
   FACTURE
 }
 
 enum SourceFacture {
   DOSSIER
+
   FRAIS_OUVERTURE_DOSSIER
+
   AUTRE
 }
 
 enum SourceMouvementFinance {
   PAIEMENT_FACTURE
+
   FRAIS_OUVERTURE_DOSSIER
+
   PROVISION
+
   TRANSFERT
+
   ACHAT
+
   LOYER
+
   SALAIRE
+
   REMBOURSEMENT
+
   IMPOT_TAXE
+
   AUTRE
 }
 
 enum TypeLigneFacture {
   HONORAIRES
+
   FRAIS_OUVERTURE_DOSSIER
+
   AUTRE
 }
 
 enum CategorieFinance {
   HONORAIRES
+
   FRAIS_OUVERTURE_DOSSIER
+
   PAIEMENT_FACTURE
+
   PROVISION
+
   REMBOURSEMENT
+
   DEPOT
+
   RETRAIT
+
   ACHAT
+
   FOURNITURES
+
   SALAIRES
+
   LOYER
+
   ELECTRICITE
+
   INTERNET
+
   TRANSPORT
+
   FRAIS_BANCAIRES
+
   IMPOTS_TAXES
+
   AUTRE
+
+  RESTAURATION
+  COMMUNICATION
+  IMPRESSION_PHOTOCOPIE
 }
 
 enum TypeRecuEncaissement {
   FRAIS_OUVERTURE_DOSSIER
+
   PROVISION
 }

@@ -1,16 +1,15 @@
 import {
-  ConflictException,
+  BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 
-import * as bcrypt from 'bcryptjs';
-
 import { PrismaService } from '../../prisma/prisma.service';
 
-import { CreateUserDto } from './dto/create-user.dto';
-
 import { UpdateUserDto } from './dto/update-user.dto';
+
+import { UpdateUserProfileDto } from './dto/update-user-profile.dto';
 
 function toPublicUser(user: any) {
   const {
@@ -45,58 +44,33 @@ export class UsersService {
     return users.map(toPublicUser);
   }
 
-  async create(dto: CreateUserDto) {
-    const existing = await this.prisma.user.findUnique({
-      where: {
-        email: dto.email,
-      },
-    });
-
-    if (existing) {
-      throw new ConflictException(
-        'Un compte existe déjà avec cet email.',
+  /**
+   * DEPRECATED legacy PATCH /users/:id (AUTH-02.3.4). Sensitive fields are REFUSED explicitly:
+   * role/active changes go through UserAdministrationService (principal only).
+   */
+  async update(id: string, dto: UpdateUserDto) {
+    if (dto.role !== undefined || dto.active !== undefined) {
+      throw new ForbiddenException(
+        'La modification du rôle ou du statut n’est plus possible par cette route. '
+        + 'Utilisez les opérations dédiées réservées au responsable principal.',
       );
     }
-
-    const passwordHash = await bcrypt.hash(dto.password, 10);
-
-    const user = await this.prisma.$transaction(async (tx) => {
-      const newUser = await tx.user.create({
-        data: {
-          name: dto.name,
-          email: dto.email,
-          passwordHash,
-          role: dto.role,
-        },
-      });
-
-      // Création du contrat uniquement si un type de contrat est fourni
-      if (dto.typeContrat) {
-        await tx.contratUtilisateur.create({
-          data: {
-            userId: newUser.id,
-            type: dto.typeContrat,
-            dateDebut: dto.dateDebutContrat
-              ? new Date(dto.dateDebutContrat)
-              : new Date(),
-            dateFin: dto.dateFinContrat
-              ? new Date(dto.dateFinContrat)
-              : undefined,
-            poste: dto.posteContrat,
-            actif: true,
-          },
-        });
-      }
-
-      return newUser;
-    });
-
-    return toPublicUser(user);
+    if (dto.name === undefined) {
+      throw new BadRequestException('Aucune modification de profil fournie.');
+    }
+    return this.updateProfile(id, { name: dto.name });
   }
 
-  async update(id: string, dto: UpdateUserDto) {
+  /** Profile fields only (`name`). Never role, active, email, password or security fields. */
+  async updateProfile(id: string, dto: UpdateUserProfileDto) {
+    const name = typeof dto.name === 'string' ? dto.name.trim() : '';
+    if (!name || name.length > 255) {
+      throw new BadRequestException('Nom invalide.');
+    }
+
     const existing = await this.prisma.user.findUnique({
       where: { id },
+      select: { id: true },
     });
 
     if (!existing) {
@@ -105,11 +79,7 @@ export class UsersService {
 
     const user = await this.prisma.user.update({
       where: { id },
-      data: {
-        name: dto.name,
-        role: dto.role,
-        active: dto.active,
-      },
+      data: { name },
     });
 
     return toPublicUser(user);

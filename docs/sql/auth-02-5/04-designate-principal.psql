@@ -1,0 +1,92 @@
+-- =================================================================================================
+-- AUTH-02.5 — DÉSIGNATION INITIALE DU RESPONSABLE PRINCIPAL.  NON EXÉCUTÉ — AUTORISATION REQUISE
+--
+-- Opération administrative UNIQUE (procédure : docs/auth-02-5-principal-governance.md §2).
+-- Ne crée AUCUN compte, ne modifie AUCUN "User", n'accorde AUCUNE délégation, ne choisit
+-- JAMAIS un avocat arbitrairement : l'identifiant du candidat est fourni explicitement.
+--
+-- Usage (psql uniquement : les méta-commandes \if, \gset, \prompt sont requises) :
+--   psql "<URL CIBLE>" \
+--     -v candidate_user_id='<User.id validé par écrit>' \
+--     -v decision_ref='<référence de la décision du cabinet, sans secret, 1-128 caractères>' \
+--     -f 04-designate-principal.psql
+--
+-- Idempotence : si une autorité existe déjà, le script S'ARRÊTE sans rien modifier (jamais
+-- d'écrasement). Concurrence : verrou de table + clé primaire 'cabinet' → une seule désignation.
+-- =================================================================================================
+\set ON_ERROR_STOP on
+\if :{?candidate_user_id}
+\else
+  \echo 'ARRÊT : paramètre -v candidate_user_id=... manquant.'
+  \quit
+\endif
+\if :{?decision_ref}
+\else
+  \echo 'ARRÊT : paramètre -v decision_ref=... manquant.'
+  \quit
+\endif
+
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
+
+-- Sérialise toute désignation/transfert concurrent (les lectures restent possibles).
+LOCK TABLE "InvitationAuthority" IN SHARE ROW EXCLUSIVE MODE;
+-- Stabilise role/active du candidat jusqu'au COMMIT (cohérent avec lockInvitationActors).
+SELECT 1 FROM "User" WHERE "id" = :'candidate_user_id' FOR SHARE;
+
+SELECT
+  NOT EXISTS (SELECT 1 FROM "InvitationAuthority")                                              AS no_authority,
+  EXISTS (SELECT 1 FROM "User" WHERE "id" = :'candidate_user_id' AND "active" AND "role" = 'AVOCAT') AS candidate_ok,
+  length(btrim(:'decision_ref')) BETWEEN 1 AND 128                                              AS reference_ok,
+  NOT EXISTS (SELECT 1 FROM "InvitationDelegation") AND NOT EXISTS (SELECT 1 FROM "UserInvitation") AS pristine
+\gset
+
+\if :no_authority
+\else
+  \echo 'ARRÊT : une autorité existe déjà. Utiliser la procédure de transfert/reprise (05). Aucune modification.'
+  ROLLBACK;
+  \quit
+\endif
+\if :candidate_ok
+\else
+  \echo 'ARRÊT : le candidat n''existe pas, est inactif ou n''est pas AVOCAT. Aucune modification.'
+  ROLLBACK;
+  \quit
+\endif
+\if :reference_ok
+\else
+  \echo 'ARRÊT : référence de décision vide ou trop longue. Aucune modification.'
+  ROLLBACK;
+  \quit
+\endif
+\if :pristine
+\else
+  \echo 'ARRÊT : des délégations ou invitations existent sans autorité : état incohérent, analyse requise.'
+  ROLLBACK;
+  \quit
+\endif
+
+-- Désignation (version 1). La contrainte InvitationAuthority_singleton_check impose id='cabinet',
+-- version > 0 et une référence non vide ; la clé primaire empêche toute seconde ligne.
+INSERT INTO "InvitationAuthority" ("id", "principalUserId", "version", "designatedAt", "designationReference", "updatedAt")
+VALUES ('cabinet', :'candidate_user_id', 1, now(), btrim(:'decision_ref'), now());
+
+-- Trace : aucun acteur applicatif (opération administrative) → référence obligatoire (CHECK actor).
+INSERT INTO "InvitationSecurityEvent" ("id", "action", "actorUserId", "subjectUserId", "adminOperationReference", "authorityVersion", "createdAt")
+VALUES ('adm_' || replace(gen_random_uuid()::text, '-', ''), 'PRINCIPAL_DESIGNATED', NULL, :'candidate_user_id', btrim(:'decision_ref'), 1, now());
+
+-- Revue AVANT validation (identifiants uniquement).
+SELECT "id", "principalUserId", "version", "designatedAt", "designationReference" FROM "InvitationAuthority";
+SELECT "action", "subjectUserId", "adminOperationReference", "authorityVersion", "createdAt"
+FROM "InvitationSecurityEvent" WHERE "action" = 'PRINCIPAL_DESIGNATED';
+
+\prompt 'Tapez exactement VALIDER pour COMMIT (toute autre saisie annule) : ' confirmation
+SELECT :'confirmation' = 'VALIDER' AS confirmed \gset
+\if :confirmed
+  COMMIT;
+  \echo 'Désignation validée. Exécuter les vérifications post-opération (governance §2.5).'
+\else
+  ROLLBACK;
+  \echo 'Annulé. Aucune modification.'
+\endif

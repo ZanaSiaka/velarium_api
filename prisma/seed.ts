@@ -2,25 +2,33 @@ import 'dotenv/config';
 import { PrismaClient, ClientType, DossierStatut } from '../generated/prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 import bcrypt from 'bcryptjs';
+import { assertLocalSeedTarget, requireSeedEmail, requireSeedSecret, requireSeedValue, SeedRefusedError } from './seed-guard';
 
-const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
+// AUTH-02.3.4 — LOCAL DEVELOPMENT ONLY (see seed-guard.ts). No password in the source: the
+// development AVOCAT is configured by SEED_USER_NAME / SEED_USER_EMAIL / SEED_USER_PASSWORD.
+// An existing account with the same canonical identity is REUSED READ-ONLY (never updated,
+// never reactivated, password untouched). Nothing secret is printed.
+const adapter = new PrismaPg({ connectionString: assertLocalSeedTarget() });
 const prisma = new PrismaClient({ adapter });
 
-const SEED_PASSWORD = 'Velarium2026!';
+async function developmentAvocat() {
+  const email = requireSeedEmail('SEED_USER_EMAIL');
+  const existing = await prisma.$queryRaw<{ id: string; active: boolean }[]>`SELECT "id", "active" FROM "User" WHERE lower(btrim("email")) = ${email} LIMIT 2`;
+  if (existing.length > 1) throw new SeedRefusedError('plusieurs comptes partagent cette identité canonique');
+  if (existing.length === 1) {
+    if (!existing[0].active) throw new SeedRefusedError('le compte existant est désactivé (aucune réactivation par seed)');
+    return { id: existing[0].id, created: false };
+  }
+  const passwordHash = await bcrypt.hash(requireSeedSecret('SEED_USER_PASSWORD'), 10);
+  const user = await prisma.user.create({
+    data: { name: requireSeedValue('SEED_USER_NAME'), email, passwordHash, role: 'AVOCAT', active: true },
+    select: { id: true },
+  });
+  return { id: user.id, created: true };
+}
 
 async function main() {
-  const passwordHash = await bcrypt.hash(SEED_PASSWORD, 10);
-
-  const avocat = await prisma.user.upsert({
-    where: { email: 'contact@cabinet-bahleroux.ci' },
-    update: {},
-    create: {
-      name: 'Me Bah-Leroux',
-      email: 'contact@cabinet-bahleroux.ci',
-      passwordHash,
-      role: 'AVOCAT',
-    },
-  });
+  const avocat = await developmentAvocat();
 
   const client1 = await prisma.client.upsert({
     where: { id: 'seed-client-kouassi' },
@@ -78,14 +86,13 @@ async function main() {
     },
   });
 
-  console.log('Seed terminé.');
-  console.log(`Compte de test : ${avocat.email} / ${SEED_PASSWORD}`);
+  console.log(`Seed terminé (compte de développement ${avocat.created ? 'créé' : 'existant réutilisé sans modification'}).`);
 }
 
 main()
-  .catch((e) => {
-    console.error(e);
-    process.exit(1);
+  .catch((e: unknown) => {
+    console.error(e instanceof SeedRefusedError ? e.message : 'Seed interrompu.');
+    process.exitCode = 1;
   })
   .finally(async () => {
     await prisma.$disconnect();

@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { SanctionsModule } from './modules/sanctions/sanctions.module';
 import { APP_GUARD } from '@nestjs/core';
 
 import { RecusModule } from './modules/recus/recus.module';
@@ -7,6 +8,7 @@ import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { PrismaModule } from './prisma/prisma.module';
 import { AuthModule } from './modules/auth/auth.module';
+import { InvitationFoundationModule } from './modules/auth/invitations/invitation-foundation.module';
 import { UsersModule } from './modules/users/users.module';
 import { ClientsModule } from './modules/clients/clients.module';
 import { DossiersModule } from './modules/dossiers/dossiers.module';
@@ -20,10 +22,16 @@ import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
 import { RolesGuard } from './common/guards/roles.guard';
 import { PaiementsModule } from './modules/paiements/paiements.module';
 import { FinanceModule } from './modules/finance/finance.module';
+import { GoogleCalendarModule } from './modules/google-calendar/google-calendar.module';
 @Module({
   imports: [
+    SanctionsModule,
     PrismaModule,
     AuthModule,
+    // AUTH-02.6.5 — local activation (development database only). Routes /invitations and
+    // /invitation-delegations. No worker, no Brevo transport and no decryption in this module:
+    // emails are sent only by the separate worker process (INVITATION_DELIVERY_WORKER_ENABLED).
+    InvitationFoundationModule,
     UsersModule,
     ClientsModule,
     DossiersModule,
@@ -37,6 +45,7 @@ import { FinanceModule } from './modules/finance/finance.module';
     RecusModule,
     PaiementsModule,
     FinanceModule,
+    GoogleCalendarModule,
   ],
 
   controllers: [AppController],

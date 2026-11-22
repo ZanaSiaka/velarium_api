@@ -1,0 +1,140 @@
+-- =================================================================================================
+-- AUTH-02.5 — TRANSFERT ADMINISTRATIF / REPRISE EXCEPTIONNELLE DE L'AUTORITÉ.
+--                                                           NON EXÉCUTÉ — AUTORISATION REQUISE
+-- Procédure : docs/auth-02-5-principal-governance.md §3 (transfert) et §4 (reprise).
+-- Tant que le transfert applicatif n'existe pas (décision D-05), c'est l'UNIQUE moyen de changer de
+-- responsable. Il exige une décision écrite du cabinet, une double validation (règle des deux
+-- personnes) et un point de restauration récent.
+--
+-- Effets, dans UNE transaction Serializable, après verrou de la ligne d'autorité (même verrou que
+-- toutes les mutations applicatives → aucune invitation/délégation concurrente) :
+--   1. principalUserId := successeur, version := version + 1 (compare-and-set sur la version attendue) ;
+--   2. TOUTES les délégations actives révoquées (elles sont liées à l'ancienne version et bloqueraient
+--      un nouvel octroi via l'index InvitationDelegation_one_current_per_delegate) ;
+--   3. TOUTES les invitations PENDING révoquées (l'activation les refuserait de toute façon : version
+--      périmée) + livraisons PENDING expirées et chiffrés purgés, comme invalidateInvitationDeliveries ;
+--   4. événements DELEGATION_REVOKED, INVITATION_REVOKED, PRINCIPAL_TRANSFERRED avec la référence.
+-- N'accorde aucune délégation, ne modifie aucun rôle/statut User, ne restaure rien.
+--
+-- Usage :
+--   psql "<URL CIBLE>" -v successor_user_id='<User.id>' -v expected_version=<version actuelle> \
+--        -v decision_ref='<référence décision, 1-128 car.>' -f 05-exceptional-authority-recovery.psql
+-- =================================================================================================
+\set ON_ERROR_STOP on
+\if :{?successor_user_id}
+\else
+  \echo 'ARRÊT : -v successor_user_id=... manquant.'
+  \quit
+\endif
+\if :{?expected_version}
+\else
+  \echo 'ARRÊT : -v expected_version=... manquant (lire la version actuelle avant, en lecture seule).'
+  \quit
+\endif
+\if :{?decision_ref}
+\else
+  \echo 'ARRÊT : -v decision_ref=... manquant.'
+  \quit
+\endif
+
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '60s';
+
+-- Même verrou que lockInvitationAuthority() : sérialise avec toutes les opérations d'invitation.
+SELECT "principalUserId" AS previous_principal_id, "version" AS current_version
+FROM "InvitationAuthority" WHERE "id" = 'cabinet' FOR UPDATE \gset
+SELECT 1 FROM "User" WHERE "id" = :'successor_user_id' FOR SHARE;
+
+SELECT
+  :current_version = (:'expected_version')::int                                                      AS version_ok,
+  EXISTS (SELECT 1 FROM "User" WHERE "id" = :'successor_user_id' AND "active" AND "role" = 'AVOCAT') AS successor_ok,
+  :'successor_user_id' <> :'previous_principal_id'                                                   AS distinct_ok,
+  length(btrim(:'decision_ref')) BETWEEN 1 AND 128                                                   AS reference_ok
+\gset
+
+\if :version_ok
+\else
+  \echo 'ARRÊT : la version a changé depuis la préparation (opération concurrente). Aucune modification.'
+  ROLLBACK;
+  \quit
+\endif
+\if :successor_ok
+\else
+  \echo 'ARRÊT : successeur inexistant, inactif ou non AVOCAT. Aucune modification.'
+  ROLLBACK;
+  \quit
+\endif
+\if :distinct_ok
+\else
+  \echo 'ARRÊT : le successeur est déjà le responsable principal. Aucune modification.'
+  ROLLBACK;
+  \quit
+\endif
+\if :reference_ok
+\else
+  \echo 'ARRÊT : référence de décision invalide. Aucune modification.'
+  ROLLBACK;
+  \quit
+\endif
+
+-- 1. Autorité : compare-and-set sur la version.
+UPDATE "InvitationAuthority"
+SET "principalUserId" = :'successor_user_id', "version" = "version" + 1, "designatedAt" = now(),
+    "designationReference" = btrim(:'decision_ref'), "updatedAt" = now()
+WHERE "id" = 'cabinet' AND "version" = :current_version;
+
+-- 2. Délégations actives : révoquées au nom de la nouvelle autorité (revokedById doit désigner un
+--    User : le successeur), avec la référence administrative dans l'événement.
+WITH revoked AS (
+  UPDATE "InvitationDelegation" SET "revokedAt" = now(), "revokedById" = :'successor_user_id'
+  WHERE "revokedAt" IS NULL
+  RETURNING "id", "delegateUserId"
+)
+INSERT INTO "InvitationSecurityEvent" ("id", "action", "actorUserId", "subjectUserId", "delegationId", "adminOperationReference", "authorityVersion", "createdAt")
+SELECT 'adm_' || replace(gen_random_uuid()::text, '-', ''), 'DELEGATION_REVOKED', NULL, r."delegateUserId", r."id",
+       btrim(:'decision_ref'), :current_version + 1, now()
+FROM revoked r;
+
+-- 3. Invitations PENDING : révocation définitive + trace.
+CREATE TEMP TABLE revoked_invitations ("id" text PRIMARY KEY, "authorityVersion" integer NOT NULL) ON COMMIT DROP;
+WITH revoked AS (
+  UPDATE "UserInvitation" SET "status" = 'REVOKED', "revokedAt" = now(), "revokedById" = :'successor_user_id'
+  WHERE "status" = 'PENDING'
+  RETURNING "id", "authorityVersion"
+)
+INSERT INTO revoked_invitations ("id", "authorityVersion") SELECT "id", "authorityVersion" FROM revoked;
+
+INSERT INTO "InvitationSecurityEvent" ("id", "action", "actorUserId", "invitationId", "adminOperationReference", "authorityVersion", "createdAt")
+SELECT 'adm_' || replace(gen_random_uuid()::text, '-', ''), 'INVITATION_REVOKED', NULL, r."id", btrim(:'decision_ref'), r."authorityVersion", now()
+FROM revoked_invitations r;
+
+-- 3b. Livraisons : même effet qu'invalidateInvitationDeliveries(…, 'INVITATION_REVOKED').
+UPDATE "InvitationDelivery"
+SET "status" = 'EXPIRED', "processedAt" = now(), "lastErrorCode" = 'INVITATION_REVOKED', "payloadPurgedAt" = now(),
+    "payloadCiphertext" = NULL, "payloadNonce" = NULL, "payloadAuthTag" = NULL, "keyVersion" = NULL
+WHERE "status" = 'PENDING' AND "invitationId" IN (SELECT "id" FROM revoked_invitations);
+UPDATE "InvitationDelivery"
+SET "payloadPurgedAt" = now(), "payloadCiphertext" = NULL, "payloadNonce" = NULL, "payloadAuthTag" = NULL, "keyVersion" = NULL
+WHERE "status" = 'UNKNOWN' AND "payloadCiphertext" IS NOT NULL AND "invitationId" IN (SELECT "id" FROM revoked_invitations);
+
+-- 4. Trace du transfert (aucun acteur applicatif → référence obligatoire).
+INSERT INTO "InvitationSecurityEvent" ("id", "action", "actorUserId", "subjectUserId", "adminOperationReference", "authorityVersion", "createdAt")
+VALUES ('adm_' || replace(gen_random_uuid()::text, '-', ''), 'PRINCIPAL_TRANSFERRED', NULL, :'successor_user_id', btrim(:'decision_ref'), :current_version + 1, now());
+
+-- Revue AVANT validation.
+SELECT "principalUserId", "version", "designationReference" FROM "InvitationAuthority";
+SELECT count(*) AS active_delegations_remaining FROM "InvitationDelegation" WHERE "revokedAt" IS NULL;
+SELECT count(*) AS pending_invitations_remaining FROM "UserInvitation" WHERE "status" = 'PENDING';
+SELECT count(*) AS invitations_revoked_now FROM revoked_invitations;
+SELECT "action", count(*) FROM "InvitationSecurityEvent" WHERE "adminOperationReference" = btrim(:'decision_ref') GROUP BY "action";
+
+\prompt 'Tapez exactement VALIDER pour COMMIT (toute autre saisie annule) : ' confirmation
+SELECT :'confirmation' = 'VALIDER' AS confirmed \gset
+\if :confirmed
+  COMMIT;
+  \echo 'Transfert validé. Effectuer les vérifications post-opération (governance §3.4 / §4.4).'
+\else
+  ROLLBACK;
+  \echo 'Annulé. Aucune modification.'
+\endif
