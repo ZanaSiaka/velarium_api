@@ -1,5 +1,14 @@
 import { DOSSIER_REFERENCE_SELECT } from '../../common/dossier-projections';
 import { exactMoney } from '../../common/finance/financial-read';
+import { BILLING_CASH_INCLUDE, isCancelledCash, paymentCancellation } from '../../common/finance/billing';
+
+/** FINANCE F04.5 — legal mention of a receipt whose encashment was cancelled (D5). */
+export function receiptCancellationMention(annulation: { date: Date | string } | null): string | null {
+    if (!annulation) return null;
+    const day = new Intl.DateTimeFormat('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'Africa/Abidjan' })
+        .format(new Date(annulation.date));
+    return `ANNULÉ le ${day} par contre-passation — ne constitue plus un encaissement actif.`;
+}
 import {
     Injectable,
     NotFoundException,
@@ -119,6 +128,9 @@ export class RecusService {
                         devise: true,
                     },
                 },
+                // FINANCE F04.5 — the receipt is kept; its encashment may have been cancelled.
+                contrePassation: BILLING_CASH_INCLUDE.contrePassation,
+                annulationOrigine: BILLING_CASH_INCLUDE.annulationOrigine,
             },
         },
 
@@ -138,8 +150,15 @@ export class RecusService {
     private serialize(
         recu: any,
     ) {
+        // FINANCE F04.5 — number, amount, date, means and original movement are unchanged; the
+        // cancellation (date, reason, author, counter-entry) is exposed next to them.
+        const cash = (recu as { mouvementFinance: Parameters<typeof paymentCancellation>[0] }).mouvementFinance;
+        const annulation = paymentCancellation(cash);
         return {
             ...recu,
+            annule: isCancelledCash(cash),
+            annulation,
+            mentionAnnulation: receiptCancellationMention(annulation),
             montantExact: exactMoney(recu.montant),
 
             montant:
@@ -387,6 +406,17 @@ export class RecusService {
                                     'center',
                             },
                         );
+                    // FINANCE F04.5 — cancelled encashment: explicit mention, no graphic redesign.
+                    const mention = (recu as { mentionAnnulation: string | null }).mentionAnnulation;
+                    if (mention) {
+                        doc.moveDown(0.5);
+                        doc
+                            .fontSize(12)
+                            .font('Helvetica-Bold')
+                            .fillColor('#b91c1c')
+                            .text(mention, { align: 'center' })
+                            .fillColor('black');
+                    }
 
                     doc.moveDown(
                         2,
@@ -777,6 +807,7 @@ export class RecusService {
       <div class="number">
         N° ${escapeHtml(recu.numero)}
       </div>
+      ${(recu as { mentionAnnulation: string | null }).mentionAnnulation ? `<p class="cancelled" style="color:#b91c1c;font-weight:bold;text-align:center;margin-top:8px">${escapeHtml((recu as { mentionAnnulation: string | null }).mentionAnnulation)}</p>` : ''}
     </div>
 
     <div class="section">

@@ -5,6 +5,7 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient, Prisma } from '../generated/prisma/client';
 import { BILLING_CASH_INCLUDE, BILLING_PROVISION_INCLUDE, readInvoiceBalance, recognizedCash } from '../src/common/finance/billing';
 import { readProvisionBalance } from '../src/common/finance/financial-read';
+import { ACTIVE_IMPUTATION_WHERE } from '../src/common/finance/imputation-history';
 
 type Finding = { code: string; qualification: string; entityType: string; id: string; relatedIds?: string[]; commentaire: string };
 async function main() {
@@ -20,7 +21,7 @@ async function main() {
           tauxTVA: true, montantTTC: true, dateEcheance: true, lignes: true,
           paiements: { include: { mouvementFinance: { include: BILLING_CASH_INCLUDE } } },
           provisions: { select: { id: true } },
-          imputationsProvision: { include: { provision: { include: BILLING_PROVISION_INCLUDE } } } } }),
+          imputationsProvision: { where: ACTIVE_IMPUTATION_WHERE, include: { provision: { include: BILLING_PROVISION_INCLUDE } } } } }),
         tx.provision.findMany({ include: BILLING_PROVISION_INCLUDE }),
         tx.fraisOuvertureDossier.findMany({ include: { mouvementFinance: { include: BILLING_CASH_INCLUDE } } }),
         tx.caisse.findMany({ select: { id: true, devise: true, active: true } }),

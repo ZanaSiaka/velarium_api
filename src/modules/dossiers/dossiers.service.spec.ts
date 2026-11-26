@@ -113,7 +113,7 @@ describe('DossiersService partial updates', () => {
     tx.user.findUnique.mockResolvedValueOnce({ active: true, role: 'AVOCAT' }).mockResolvedValueOnce({ active: false });
     const consoleSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
     try {
-      await expect(service.create({ montantFraisOuverture: 100, fraisOuvertureRegles: true, clientId: 'client', avocatResponsableId: 'avocat' } as any, 'user')).rejects.toThrow(BadRequestException);
+      await expect(service.create({ montantFraisOuverture: 100, fraisOuvertureRegles: true, clientId: 'client', avocatResponsableId: 'avocat' } as any, 'user', '3f1c2b8e-4a5d-4e6f-9a7b-1c2d3e4f5a6b')).rejects.toThrow(BadRequestException);
     } finally { consoleSpy.mockRestore(); }
   });
   it('allows updating a historical unpaid dossier without changing its fees', async () => {

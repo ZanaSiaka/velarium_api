@@ -5,6 +5,8 @@ import {
   Controller,
   Delete,
   Get,
+  GoneException,
+  Headers,
   Param,
   Post,
   Query,
@@ -32,6 +34,8 @@ import {
 import {
   CreateImputationProvisionDto,
 } from './dto/create-imputation-provision.dto';
+
+import { WithdrawImputationDto } from './dto/withdraw-imputation.dto';
 
 type AuthenticatedRequest =
   Request & {
@@ -70,6 +74,7 @@ export class ProvisionsController {
   // ENCAISSEMENT D'UNE PROVISION
   // ============================================================
 
+  // FINANCE F03 — Idempotency-Key (UUID v4) required; see common/finance/idempotency.ts.
   @Post()
   create(
     @Req()
@@ -77,6 +82,9 @@ export class ProvisionsController {
 
     @Body()
     dto: CreateProvisionDto,
+
+    @Headers('idempotency-key')
+    requestKey?: string,
   ) {
     const userId =
       request.user?.id ??
@@ -92,58 +100,66 @@ export class ProvisionsController {
     return this.provisionsService.create(
       dto,
       userId,
+      requestKey,
     );
   }
+  /** Authenticated user id (same extraction as the other routes of this controller). */
+  private actor(request: AuthenticatedRequest) {
+    const userId = request.user?.id ?? request.user?.userId ?? request.user?.sub;
+    if (!userId) throw new UnauthorizedException('Utilisateur authentifié introuvable.');
+    return userId;
+  }
+
   // ============================================================
   // IMPUTATION D'UNE PROVISION
   // ============================================================
 
+  // FINANCE F04.5d.2 — Idempotency-Key (UUID v4) now REQUIRED (F03 convention, 400 when missing):
+  // to be deployed together with the frontend of F04.5d.3, which sends it.
   @Post(':id/imputations')
   createImputation(
-    @Req()
-    request: AuthenticatedRequest,
-
-    @Param('id')
-    provisionId: string,
-
-    @Body()
-    dto: CreateImputationProvisionDto,
+    @Req() request: AuthenticatedRequest,
+    @Param('id') provisionId: string,
+    @Body() dto: CreateImputationProvisionDto,
+    @Headers('idempotency-key') requestKey?: string,
   ) {
-    const userId =
-      request.user?.id ??
-      request.user?.userId ??
-      request.user?.sub;
-
-    if (!userId) {
-      throw new UnauthorizedException(
-        'Utilisateur authentifié introuvable.',
-      );
-    }
-
-    return this.provisionsService.createImputation(
-      provisionId,
-      dto,
-      userId,
-    );
+    return this.provisionsService.createImputation(provisionId, dto, this.actor(request), requestKey);
   }
 
   // ============================================================
-  // RETRAIT D'UNE IMPUTATION
+  // RETRAIT LOGIQUE D'UNE IMPUTATION — FINANCE F04.5d.2
   // ============================================================
 
-  @Delete(':id/imputations/:imputationId')
-  removeImputation(
+  /** Read-only preview: figures before/after, consequences, eligibility (never an authorisation). */
+  @Get(':id/imputations/:imputationId/retrait/apercu')
+  previewImputationWithdrawal(
     @Req() request: AuthenticatedRequest,
-    @Param('id')
-    provisionId: string,
-
-    @Param('imputationId')
-    imputationId: string,
+    @Param('id') provisionId: string,
+    @Param('imputationId') imputationId: string,
   ) {
-    return this.provisionsService.removeImputation(
-      provisionId,
-      imputationId,
-      request.user?.id ?? request.user?.userId ?? request.user?.sub,
-    );
+    return this.provisionsService.previewImputationWithdrawal(provisionId, imputationId, this.actor(request));
+  }
+
+  /** Confirmation: Idempotency-Key required; body { motif } (10–500 characters once trimmed). */
+  @Post(':id/imputations/:imputationId/retrait')
+  withdrawImputation(
+    @Req() request: AuthenticatedRequest,
+    @Param('id') provisionId: string,
+    @Param('imputationId') imputationId: string,
+    @Body() dto: WithdrawImputationDto,
+    @Headers('idempotency-key') requestKey?: string,
+  ) {
+    return this.provisionsService.withdrawImputation(provisionId, imputationId, this.actor(request), dto, requestKey);
+  }
+
+  // FINANCE F04.5d.1 — the physical deletion is gone: an imputation is withdrawn LOGICALLY through
+  // POST :id/imputations/:imputationId/retrait. This route answers 410 and writes nothing (access
+  // still filtered by FinancialDataGuard).
+  @Delete(':id/imputations/:imputationId')
+  removeImputation(): never {
+    throw new GoneException({
+      code: 'RETRAIT_LOGIQUE_REQUIS',
+      message: "Le retrait d'une imputation doit être effectué via la procédure de retrait sécurisée.",
+    });
   }
 }

@@ -1,25 +1,96 @@
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CONCURRENCY_CONFLICT_CODE } from './idempotency';
+
+const RETRYABLE_SQLSTATES = new Set(['40001', '40P01']); // serialization failure, deadlock
 
 export function isTreasuryConflict(error: unknown): boolean {
   if (!error || typeof error !== 'object' || !('code' in error)) return false;
   if (error.code === 'P2034') return true;
-  if (error.code !== 'P2010' || !('meta' in error) || !error.meta || typeof error.meta !== 'object' || !('code' in error.meta)) return false;
-  return error.meta.code === '40001' || error.meta.code === '40P01';
+  if (
+    error.code !== 'P2010' ||
+    !('meta' in error) ||
+    !error.meta ||
+    typeof error.meta !== 'object'
+  )
+    return false;
+  const meta = error.meta as {
+    code?: unknown;
+    driverAdapterError?: { cause?: { originalCode?: unknown; kind?: unknown } };
+  };
+  // FINANCE F03 — with Prisma 7 driver adapters (@prisma/adapter-pg) the SQLSTATE is reported in
+  // meta.driverAdapterError.cause.originalCode, not in meta.code (observed on PostgreSQL 18).
+  const cause = meta.driverAdapterError?.cause;
+  return (
+    RETRYABLE_SQLSTATES.has(String(meta.code)) ||
+    RETRYABLE_SQLSTATES.has(String(cause?.originalCode)) ||
+    cause?.kind === 'TransactionWriteConflict'
+  );
 }
 
-export async function treasuryTransaction<T>(prisma: PrismaService, work: (tx: Prisma.TransactionClient) => Promise<T>, options: boolean | { maxWait?: number; timeout?: number } = false): Promise<T> {
+/**
+ * FINANCE F04.4b.2 — limits of the financial transactions that load a whole invoice/billing tree
+ * (cancellation preview and confirmation). Prisma's default relation strategy issues one SQL
+ * statement per relation level: 60 to 130 round trips for one payment. On a remote PostgreSQL
+ * (Neon, ~100–200 ms per round trip) that is 6 to 25 s, beyond Prisma's defaults (timeout 5 s,
+ * maxWait 2 s). Same values as the client import (src/modules/clients/import), the other long
+ * financial transaction. Isolation levels are unchanged.
+ */
+export const FINANCE_TRANSACTION_LIMITS = { maxWait: 10_000, timeout: 30_000 } as const;
+
+export const FINANCE_TRANSACTION_TIMEOUT_CODE = 'FINANCE_TRANSACTION_TIMEOUT';
+export const FINANCE_READ_TIMEOUT_MESSAGE = 'Le délai de vérification financière a été dépassé. Veuillez réessayer.';
+export const FINANCE_WRITE_TIMEOUT_MESSAGE =
+  'Le délai de vérification financière a été dépassé : l’opération n’est pas confirmée. Vérifiez les opérations enregistrées, puis réessayez : la même demande sera reprise sans doublon.';
+
+/** P2028: interactive transaction expired (timeout) or could not start in time (maxWait). */
+export const isTransactionTimeout = (error: unknown) =>
+  !!error && typeof error === 'object' && 'code' in error && error.code === 'P2028';
+
+/**
+ * Explicit, temporary error (503 + stable code) instead of a generic 500. For a write, the outcome
+ * is presented as NOT confirmed: the client keeps its Idempotency-Key and resends the same request
+ * (a replay returns the original result; uniqueness constraints forbid a second counter-entry).
+ */
+export function transactionTimeoutError(kind: 'read' | 'write') {
+  return new ServiceUnavailableException({
+    message: kind === 'read' ? FINANCE_READ_TIMEOUT_MESSAGE : FINANCE_WRITE_TIMEOUT_MESSAGE,
+    code: FINANCE_TRANSACTION_TIMEOUT_CODE,
+  });
+}
+
+/**
+ * FINANCE F04.4b.2 — consistent read-only snapshot for financial previews (RepeatableRead, as
+ * before), with the remote-database limits and the explicit timeout error.
+ */
+export async function financeReadTransaction<T>(prisma: PrismaService, work: (tx: Prisma.TransactionClient) => Promise<T>, limits: { maxWait?: number; timeout?: number } = FINANCE_TRANSACTION_LIMITS): Promise<T> {
+  try {
+    return await prisma.$transaction(work, { isolationLevel: 'RepeatableRead', ...limits });
+  } catch (error) {
+    if (isTransactionTimeout(error)) throw transactionTimeoutError('read');
+    throw error;
+  }
+}
+
+type TreasuryTransactionOptions = boolean | { maxWait?: number; timeout?: number; idempotent?: boolean };
+
+export async function treasuryTransaction<T>(prisma: PrismaService, work: (tx: Prisma.TransactionClient) => Promise<T>, options: TreasuryTransactionOptions = false): Promise<T> {
+  // `true` (F03) = idempotent write; an object may carry limits and `idempotent` (F04.4b.2).
+  const idempotent = options === true || (typeof options === 'object' && options.idempotent === true);
+  const limits = typeof options === 'object' ? { ...(options.maxWait !== undefined ? { maxWait: options.maxWait } : {}), ...(options.timeout !== undefined ? { timeout: options.timeout } : {}) } : {};
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      return await prisma.$transaction(work, { isolationLevel: 'Serializable', maxWait: 10_000, timeout: 20_000, ...(typeof options === 'object' ? options : {}) });
+      return await prisma.$transaction(work, { isolationLevel: 'Serializable', maxWait: 10_000, timeout: 20_000, ...limits });
     } catch (error) {
+      // An expired transaction is not retried (it would only multiply the wait): explicit 503.
+      if (isTransactionTimeout(error)) throw transactionTimeoutError('write');
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
-      if (!isTreasuryConflict(error) && !(options === true && code === 'P2002')) throw error;
-      if (attempt === 2) throw new ConflictException('Opération concurrente non finalisée. Vérifiez les opérations enregistrées avant de réessayer.');
+      if (!isTreasuryConflict(error) && !(idempotent && code === 'P2002')) throw error;
+      if (attempt === 2) throw new ConflictException({ message: 'Opération concurrente non finalisée. Vérifiez les opérations enregistrées avant de réessayer.', code: CONCURRENCY_CONFLICT_CODE });
     }
   }
-  throw new ConflictException('Veuillez réessayer cette opération.');
+  throw new ConflictException({ message: 'Veuillez réessayer cette opération.', code: CONCURRENCY_CONFLICT_CODE });
 }
 
 // All treasury writers and account mutations lock the same rows before reading them.
@@ -46,11 +117,16 @@ export function treasuryAmount(value: number, allowZero = false) {
 }
 
 export async function readTreasuryAccounts(db: Prisma.TransactionClient, ids?: readonly string[]) {
-  const [accounts, source, destination] = await Promise.all([
-    db.caisse.findMany({ where: ids ? { id: { in: [...ids] } } : undefined, orderBy: { createdAt: 'asc' } }),
-    db.mouvementFinance.groupBy({ by: ['caisseId', 'type'], where: ids ? { caisseId: { in: [...ids] } } : undefined, _sum: { montant: true }, _count: { _all: true } }),
-    db.mouvementFinance.groupBy({ by: ['caisseDestinationId', 'type'], where: { caisseDestinationId: ids ? { in: [...ids] } : { not: null } }, _sum: { montant: true }, _count: { _all: true } }),
-  ]);
+  const readAccounts = () => db.caisse.findMany({ where: ids ? { id: { in: [...ids] } } : undefined, orderBy: { createdAt: 'asc' } });
+  const readSource = () => db.mouvementFinance.groupBy({ by: ['caisseId', 'type'], where: ids ? { caisseId: { in: [...ids] } } : undefined, _sum: { montant: true }, _count: { _all: true } });
+  const readDestination = () => db.mouvementFinance.groupBy({ by: ['caisseDestinationId', 'type'], where: { caisseDestinationId: ids ? { in: [...ids] } : { not: null } }, _sum: { montant: true }, _count: { _all: true } });
+  // FINANCE F04.4b.2 — a transaction client owns ONE connection: concurrent queries on it are only
+  // queued by node-postgres (deprecated, removed in pg@9) and gain nothing. Read sequentially there;
+  // the pooled client (no transaction) keeps its three parallel reads on separate connections.
+  const inTransaction = !('$transaction' in db);
+  const [accounts, source, destination] = inTransaction
+    ? [await readAccounts(), await readSource(), await readDestination()]
+    : await Promise.all([readAccounts(), readSource(), readDestination()]);
   const totals = new Map(accounts.map(account => [account.id, { incoming: new Prisma.Decimal(0), outgoing: new Prisma.Decimal(0), history: false }]));
   for (const row of source) {
     const total = totals.get(row.caisseId);

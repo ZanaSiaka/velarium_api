@@ -1,6 +1,10 @@
 import { lockTreasuryAccounts, readTreasuryAccounts, serializeTreasuryAccount, treasuryAmount, treasuryCurrency, treasuryTransaction } from '../../common/finance/treasury';
+import { readMovementRelations } from '../../common/finance/dashboard-read';
 import { isUUID, validateSync } from 'class-validator';
 import { CreateDossierExpenseDto, DOSSIER_EXPENSE_CATEGORIES } from './dto/create-dossier-expense.dto';
+import { assertManualFinanceCategory } from './finance-categories';
+import { assertSameRequest, idempotentId, normalizedText, requireIdempotencyKey, sameMoney, sameOptionalDate } from '../../common/finance/idempotency';
+import { ACCOUNT_PROOF_VERSION, accountRequest, assertSameAccountRequest, readAccountProof } from '../../common/finance/account-idempotency';
 import {
     BadRequestException,
     ConflictException,
@@ -41,12 +45,95 @@ import {
     TypeCaisse,
 } from '../../../generated/prisma/client';
 
-type CreatedMouvement = Omit<Prisma.MouvementFinanceGetPayload<{ include: {
-    caisse: { select: { id: true; nom: true; type: true } };
-    caisseDestination: { select: { id: true; nom: true; type: true } };
-    user: { select: { id: true; name: true; email: true } };
-    dossier: { select: { id: true; reference: true } };
-} }>, 'montant'> & { montant: number };
+// FINANCE F04.2 — what every movement list exposes about cancellations (no other user data than
+// the author's name). The original stays visible; its counter-entry is listed as its own row.
+const CANCELLATION_READ_INCLUDE = {
+    contrePassation: { select: { id: true, date: true } },
+    contrePasseMouvement: { select: { id: true, type: true, date: true } },
+    annulationOrigine: { select: { id: true, motif: true, createdAt: true, auteur: { select: { id: true, name: true } } } },
+} satisfies Prisma.MouvementFinanceInclude;
+
+// FINANCE F04.4b.1 — invoice of an invoice-payment movement, read through the real relations:
+// original encashment → Paiement → Facture; counter-entry → reversed movement → Paiement → Facture.
+// Loaded in the same findMany (no N+1). Labels (sourceReference / sourceLibelle) are never parsed.
+const INVOICE_SELECT = { facture: { select: { id: true, numero: true } } } satisfies Prisma.PaiementSelect;
+// FINANCE F04.5 — provision of a provision movement (original: movement → Provision, receipt on the
+// movement; counter-entry: reversed movement → Provision / receipt). Same single findMany.
+const PROVISION_SELECT = { id: true, dossierId: true } satisfies Prisma.ProvisionSelect;
+const RECEIPT_SELECT = { id: true, numero: true } satisfies Prisma.RecuEncaissementSelect;
+const MOVEMENT_INVOICE_READ_INCLUDE = {
+    paiement: { select: INVOICE_SELECT },
+    provision: { select: PROVISION_SELECT },
+    recuEncaissement: { select: RECEIPT_SELECT },
+    contrePasseMouvement: { select: { id: true, type: true, date: true, paiement: { select: INVOICE_SELECT },
+        provision: { select: PROVISION_SELECT }, recuEncaissement: { select: RECEIPT_SELECT } } },
+} satisfies Prisma.MouvementFinanceInclude;
+
+type LinkedProvision = { id: string; dossierId: string } | null;
+type LinkedReceipt = { id: string; numero: string } | null;
+type MovementInvoiceRow = {
+    source: SourceMouvementFinance;
+    paiement: { facture: { id: string; numero: string } } | null;
+    provision: LinkedProvision;
+    recuEncaissement: LinkedReceipt;
+    contrePasseMouvement: { id: string; type: string; date: Date; paiement: { facture: { id: string; numero: string } } | null;
+        provision: LinkedProvision; recuEncaissement: LinkedReceipt } | null;
+};
+
+/**
+ * Replaces the internal relations by `facture: {id, numero} | null` and (F04.5)
+ * `provision: {id, dossierId, recu: {id, numero} | null} | null`; contrePasseMouvement keeps its F04.2 shape.
+ */
+export function withMovementInvoice<T extends MovementInvoiceRow>(row: T) {
+    const { paiement, provision, recuEncaissement, contrePasseMouvement, ...rest } = row;
+    const reversal = row.source === SourceMouvementFinance.CONTRE_PASSATION;
+    const reversed = reversal ? contrePasseMouvement?.paiement?.facture : null;
+    const invoice = paiement?.facture ?? reversed ?? null;
+    const provisionOf = provision
+        ? { provision, recu: recuEncaissement }
+        : reversal && contrePasseMouvement?.provision
+            ? { provision: contrePasseMouvement.provision, recu: contrePasseMouvement.recuEncaissement }
+            : null;
+    return {
+        ...rest,
+        contrePasseMouvement: contrePasseMouvement ? { id: contrePasseMouvement.id, type: contrePasseMouvement.type, date: contrePasseMouvement.date } : null,
+        facture: invoice ? { id: invoice.id, numero: invoice.numero } : null,
+        provision: provisionOf
+            ? { id: provisionOf.provision.id, dossierId: provisionOf.provision.dossierId,
+                recu: provisionOf.recu ? { id: provisionOf.recu.id, numero: provisionOf.recu.numero } : null }
+            : null,
+    };
+}
+
+const CREATED_MOVEMENT_INCLUDE = {
+    caisse: { select: { id: true, nom: true, type: true } },
+    caisseDestination: { select: { id: true, nom: true, type: true } },
+    user: { select: { id: true, name: true, email: true } },
+    dossier: { select: { id: true, reference: true } },
+} satisfies Prisma.MouvementFinanceInclude;
+type CreatedMouvement = Omit<Prisma.MouvementFinanceGetPayload<{ include: typeof CREATED_MOVEMENT_INCLUDE }>, 'montant'> & { montant: number };
+type CreatedMovementRelations = Pick<Prisma.MouvementFinanceGetPayload<{ include: typeof CREATED_MOVEMENT_INCLUDE }>, 'caisse' | 'caisseDestination' | 'user' | 'dossier'>;
+/**
+ * FINANCE F04.7.2d — the relations of CREATED_MOVEMENT_INCLUDE (same selections), read SEQUENTIALLY on the
+ * client of the caller (the write transaction): an `include` made Prisma load them concurrently on that
+ * connection. Accounts (source and destination) in one read; user; dossier only when the movement has one.
+ */
+async function readCreatedMovementRelations(
+    db: Prisma.TransactionClient,
+    row: { caisseId: string; caisseDestinationId: string | null; userId: string; dossierId: string | null },
+): Promise<CreatedMovementRelations> {
+    const accountSelect = { ...CREATED_MOVEMENT_INCLUDE.caisse.select, ...CREATED_MOVEMENT_INCLUDE.caisseDestination.select };
+    const accountIds = row.caisseDestinationId ? [row.caisseId, row.caisseDestinationId] : [row.caisseId];
+    const accounts = new Map((await db.caisse.findMany({ where: { id: { in: accountIds } }, select: accountSelect })).map(account => [account.id, account]));
+    const user = await db.user.findUniqueOrThrow({ where: { id: row.userId }, select: CREATED_MOVEMENT_INCLUDE.user.select });
+    const dossier = row.dossierId ? await db.dossier.findUnique({ where: { id: row.dossierId }, select: CREATED_MOVEMENT_INCLUDE.dossier.select }) : null;
+    return {
+        caisse: accounts.get(row.caisseId)!,
+        caisseDestination: row.caisseDestinationId ? accounts.get(row.caisseDestinationId) ?? null : null,
+        user,
+        dossier,
+    };
+}
 @Injectable()
 export class FinanceService {
 
@@ -208,34 +295,61 @@ export class FinanceService {
                                 true,
                         },
                     },
+
+                    ...CANCELLATION_READ_INCLUDE,
+                    ...MOVEMENT_INVOICE_READ_INCLUDE,
                 },
             });
 
 
             return { ...serializeTreasuryAccount(account), mouvements: mouvements.map(row => ({
-                ...row, montant: row.montant.toNumber(), montantExact: row.montant.toFixed(2),
+                ...withMovementInvoice(row), montant: row.montant.toNumber(), montantExact: row.montant.toFixed(2),
             })) };
         };
         return db === this.prisma ? this.prisma.$transaction(read, { isolationLevel: 'RepeatableRead' }) : read(db);
     }
 
-    async createCaisse(dto: CreateCaisseDto, userId: string, role: Role) {
+    /**
+     * FINANCE F04.7.1c.1 — idempotent creation (`Idempotency-Key` required, id `account-<key>`).
+     * The opening balance is the `soldeInitial` column (no cash movement is created). The normalised
+     * original request and the historical result are written in the CAISSE_CREEE log, in the same
+     * transaction: a replay is recognised from that proof, never from the current state of the account
+     * (it may have been modified, deactivated or deleted since). A replay writes nothing.
+     */
+    async createCaisse(dto: CreateCaisseDto, userId: string, role: Role, rawKey?: unknown) {
         this.permissions.require(this.permissions.canCreateCaisse(role), 'Création du compte non autorisée.');
+        const id = idempotentId('account', requireIdempotencyKey(rawKey));
         if (!dto.nom?.trim() || !dto.type) throw new BadRequestException('Nom et type du compte obligatoires.');
         const initial = treasuryAmount(dto.soldeInitial ?? 0, true);
         const currency = treasuryCurrency(dto.devise ?? 'XOF');
+        const values = {
+            nom: dto.nom.trim(), type: dto.type, devise: currency, soldeInitial: initial,
+            institution: this.normalizeOptionalText(dto.institution), identifiant: this.normalizeOptionalText(dto.identifiant),
+            titulaire: this.normalizeOptionalText(dto.titulaire), moyensOperation: dto.moyensOperation ?? this.getDefaultMoyensOperation(dto.type),
+            active: dto.active ?? true,
+        };
+        const requested = accountRequest(values);
         return treasuryTransaction(this.prisma, async tx => {
-            const account = await tx.caisse.create({ data: {
-                nom: dto.nom.trim(), type: dto.type, devise: currency, soldeInitial: initial,
-                institution: this.normalizeOptionalText(dto.institution), identifiant: this.normalizeOptionalText(dto.identifiant),
-                titulaire: this.normalizeOptionalText(dto.titulaire), moyensOperation: dto.moyensOperation ?? this.getDefaultMoyensOperation(dto.type),
-                active: dto.active ?? true,
-            } });
+            // Replay check BEFORE any write (and before the name/balance rules): a retry after success replays.
+            const proofLog = await tx.activityLog.findFirst({ where: { action: 'CAISSE_CREEE', entityType: 'Caisse', entityId: id }, orderBy: { createdAt: 'asc' }, select: { userId: true, metadata: true } });
+            const existing = await tx.caisse.findUnique({ where: { id }, select: { id: true } });
+            if (proofLog || existing) {
+                const proof = proofLog ? readAccountProof(proofLog.metadata) : null;
+                if (!proofLog || !proof) throw new ConflictException({ code: 'RESULTAT_HISTORIQUE_INDISPONIBLE',
+                    message: 'Cette demande a déjà été traitée, mais la preuve de la création d’origine est introuvable : vérifiez les comptes financiers avant toute nouvelle opération.' });
+                assertSameAccountRequest(proof, proofLog.userId, userId, requested);
+                // Historical result (as created) + current state (null when the account was deleted since).
+                const current = existing ? (await readTreasuryAccounts(tx, [id]))[0] : undefined;
+                return { ...proof.resultat, rejeu: true, etatActuel: current ? serializeTreasuryAccount(current) : null };
+            }
+            const account = await tx.caisse.create({ data: { id, ...values } });
+            const result = serializeTreasuryAccount({ ...account, totalEntrees: new Prisma.Decimal(0), totalSorties: new Prisma.Decimal(0), solde: initial, hasHistory: false });
             await this.activityLog.log({ userId, action: 'CAISSE_CREEE', entityType: 'Caisse', entityId: account.id,
                 metadata: { nom: account.nom, type: account.type, institution: account.institution, identifiant: account.identifiant,
-                    titulaire: account.titulaire, moyensOperation: account.moyensOperation, soldeInitial: initial.toNumber() } }, tx);
-            return serializeTreasuryAccount({ ...account, totalEntrees: new Prisma.Decimal(0), totalSorties: new Prisma.Decimal(0), solde: initial, hasHistory: false });
-        });
+                    titulaire: account.titulaire, moyensOperation: account.moyensOperation, soldeInitial: initial.toNumber(),
+                    idempotence: { version: ACCOUNT_PROOF_VERSION, requete: requested, resultat: JSON.parse(JSON.stringify(result)) as Record<string, unknown> } } }, tx);
+            return { ...result, rejeu: false };
+        }, { idempotent: true });
     }
 
     async updateCaisse(id: string, dto: UpdateCaisseDto, userId: string, role: Role) {
@@ -470,17 +584,23 @@ export class FinanceService {
                                 true,
                         },
                     },
+
+                    ...CANCELLATION_READ_INCLUDE,
+                    ...MOVEMENT_INVOICE_READ_INCLUDE,
                 },
             });
 
         const items = mouvements.map(mouvement => ({
-            ...mouvement, montant: Number(mouvement.montant), montantExact: mouvement.montant.toFixed(2),
+            ...withMovementInvoice(mouvement), montant: Number(mouvement.montant), montantExact: mouvement.montant.toFixed(2),
         }));
         if (!options?.avecTotaux) return items;
         // Same filtered result, one query; no frontend floating-point sums.
+        // FINANCE F04.2 — totals cover ACTIVE operations: a cancelled original and its counter-entry
+        // are both excluded (the pair nets to zero; excluding only one would count it twice).
         const totals = new Map<string, Prisma.Decimal>();
         let sansDevise = 0;
         for (const row of mouvements) {
+            if (row.source === SourceMouvementFinance.CONTRE_PASSATION || row.contrePassation) continue;
             const devise = row.caisse.devise?.trim();
             if (!devise) { sansDevise++; continue; }
             totals.set(devise, (totals.get(devise) ?? new Prisma.Decimal(0)).plus(row.montant));
@@ -560,6 +680,37 @@ export class FinanceService {
         }, true);
     }
 
+    /**
+     * FINANCE F03 — POST /finance/mouvements. The movement id is `manual-movement-<key>`: a retry of
+     * the same request returns the original movement without any new write; a different request with
+     * the same key is refused (409). Rules, locks and audit are those of createMouvement.
+     */
+    async createManualMouvement(dto: CreateMouvementDto, userId: string, role: Role, rawKey: unknown): Promise<CreatedMouvement> {
+        this.permissions.require(this.permissions.canCreateMouvement(role), 'Vous n’avez pas les permissions nécessaires pour enregistrer un mouvement financier.');
+        const id = idempotentId('manual-movement', requireIdempotencyKey(rawKey));
+        return treasuryTransaction(this.prisma, async tx => {
+            // FINANCE F04.7.2d — scalars first, then the relations sequentially (no concurrent relation loads).
+            const stored = await tx.mouvementFinance.findUnique({ where: { id } });
+            const existing = stored ? { ...stored, ...(await readCreatedMovementRelations(tx, stored)) } : null;
+            if (existing) {
+                const transfer = dto.type === 'TRANSFERT';
+                assertSameRequest([
+                    existing.userId === userId, existing.type === dto.type, sameMoney(existing.montant, dto.montant),
+                    existing.categorie === dto.categorie, existing.caisseId === dto.caisseId,
+                    existing.caisseDestinationId === (transfer ? dto.caisseDestinationId ?? null : null),
+                    existing.source === (transfer ? SourceMouvementFinance.TRANSFERT : dto.source),
+                    existing.sourceLibelle === normalizedText(dto.sourceLibelle), existing.sourceReference === normalizedText(dto.sourceReference),
+                    existing.tiers === normalizedText(dto.tiers), existing.description === normalizedText(dto.description),
+                    existing.reference === normalizedText(dto.reference), existing.pieceJointe === normalizedText(dto.pieceJointe),
+                    existing.moyenPaiement === (dto.moyenPaiement ?? null), existing.dossierId === (dto.dossierId ?? null),
+                    sameOptionalDate(existing.date, dto.date),
+                ]);
+                return { ...existing, montant: Number(existing.montant) };
+            }
+            return this.createMouvement(dto, userId, role, tx, id);
+        }, true);
+    }
+
     async createMouvement(
         dto: CreateMouvementDto,
         userId: string,
@@ -574,6 +725,10 @@ export class FinanceService {
             ),
             'Vous n’avez pas les permissions nécessaires pour enregistrer un mouvement financier.',
         );
+
+        // FINANCE F02 — every path of this method is manual (route or dossier expense); business
+        // modules write their own movements. Checked before any lock or database read.
+        assertManualFinanceCategory(dto.categorie);
 
         if (!tx) return treasuryTransaction(this.prisma, client => this.createMouvement(dto, userId, role, client, movementId));
         const requestedAmount = treasuryAmount(dto.montant);
@@ -644,6 +799,8 @@ export class FinanceService {
                     SourceMouvementFinance.PROVISION,
                     SourceMouvementFinance.FRAIS_OUVERTURE_DOSSIER,
                     SourceMouvementFinance.TRANSFERT,
+                    // FINANCE F04.2 — written only by the cancellation engine.
+                    SourceMouvementFinance.CONTRE_PASSATION,
                 ];
 
             if (
@@ -839,7 +996,7 @@ export class FinanceService {
         // CREATION
         // ============================================================
 
-        const mouvement =
+        const created =
             await db.mouvementFinance.create({
                 data: {
                     ...(movementId ? { id: movementId } : {}),
@@ -895,58 +1052,11 @@ export class FinanceService {
                         dto.dossierId ??
                         null,
                 },
-
-                include: {
-                    caisse: {
-                        select: {
-                            id:
-                                true,
-
-                            nom:
-                                true,
-
-                            type:
-                                true,
-                        },
-                    },
-
-                    caisseDestination: {
-                        select: {
-                            id:
-                                true,
-
-                            nom:
-                                true,
-
-                            type:
-                                true,
-                        },
-                    },
-
-                    user: {
-                        select: {
-                            id:
-                                true,
-
-                            name:
-                                true,
-
-                            email:
-                                true,
-                        },
-                    },
-
-                    dossier: {
-                        select: {
-                            id:
-                                true,
-
-                            reference:
-                                true,
-                        },
-                    },
-                },
             });
+        // FINANCE F04.7.2d — the relations returned with the movement (same selections as
+        // CREATED_MOVEMENT_INCLUDE) are read sequentially after the write, on the same transaction client:
+        // an `include` made Prisma load them concurrently on that connection.
+        const mouvement = { ...created, ...(await readCreatedMovementRelations(db, created)) };
 
         // ============================================================
         // AUDIT
@@ -1021,15 +1131,19 @@ export class FinanceService {
     async getDashboard(role: Role) {
         this.permissions.require(this.permissions.canViewFinance(role) && this.permissions.canViewCaisses(role), 'Consultation du tableau de bord financier non autorisée.');
         return this.prisma.$transaction(async tx => {
+            // FINANCE F04.7.2b — ONE transaction connection: every read is sequential (no Promise.all,
+            // refused by pg@9), all inside the same RepeatableRead snapshot. The relations of the 10 most
+            // recent movements (formerly one Prisma statement per relation, 8) come from ONE statement,
+            // merged by id onto the scalar rows; selections are unchanged.
             const accounts = await readTreasuryAccounts(tx);
-            const [flows, recent] = await Promise.all([
-                tx.mouvementFinance.groupBy({ by: ['caisseId', 'type'], where: { type: { in: ['ENTREE', 'SORTIE'] } }, _sum: { montant: true } }),
-                tx.mouvementFinance.findMany({ orderBy: { date: 'desc' }, take: 10, include: {
-                    caisse: { select: { id: true, nom: true, type: true, devise: true } },
-                    caisseDestination: { select: { id: true, nom: true, type: true, devise: true } },
-                    user: { select: { id: true, name: true, email: true } }, dossier: { select: { id: true, reference: true } },
-                } }),
-            ]);
+            const flows = await tx.mouvementFinance.groupBy({ by: ['caisseId', 'type', 'source'], where: { type: { in: ['ENTREE', 'SORTIE'] } }, _sum: { montant: true } });
+            const latest = await tx.mouvementFinance.findMany({ orderBy: { date: 'desc' }, take: 10 });
+            const relations = await readMovementRelations(tx, latest.map(row => row.id));
+            const recent = latest.map(row => {
+                const related = relations.get(row.id);
+                if (!related) throw new ConflictException('Lecture des derniers mouvements incohérente. Veuillez réessayer.');
+                return { ...row, ...related };
+            });
             const totals = new Map<string, { solde: Prisma.Decimal; totalEntrees: Prisma.Decimal; totalSorties: Prisma.Decimal }>();
             const accountCurrency = new Map(accounts.map(row => [row.id, row.devise]));
             for (const row of accounts) {
@@ -1040,8 +1154,17 @@ export class FinanceService {
             for (const row of flows) {
                 const total = totals.get(accountCurrency.get(row.caisseId)!);
                 if (!total) continue;
-                if (row.type === 'ENTREE') total.totalEntrees = total.totalEntrees.plus(row._sum.montant ?? 0);
-                if (row.type === 'SORTIE') total.totalSorties = total.totalSorties.plus(row._sum.montant ?? 0);
+                const amount = row._sum.montant ?? 0;
+                // FINANCE F04.2 — a counter-entry neutralises the flow it reverses: the reversal of an
+                // entry (a SORTIE) reduces the entries, the reversal of an exit (an ENTREE) reduces the
+                // exits. Balances are unaffected (they come from readTreasuryAccounts).
+                if (row.source === SourceMouvementFinance.CONTRE_PASSATION) {
+                    if (row.type === 'SORTIE') total.totalEntrees = total.totalEntrees.minus(amount);
+                    if (row.type === 'ENTREE') total.totalSorties = total.totalSorties.minus(amount);
+                    continue;
+                }
+                if (row.type === 'ENTREE') total.totalEntrees = total.totalEntrees.plus(amount);
+                if (row.type === 'SORTIE') total.totalSorties = total.totalSorties.plus(amount);
             }
             const currency = totals.size === 0 ? 'XOF' : totals.size === 1 && /^[A-Z]{3}$/.test([...totals.keys()][0]) ? [...totals.keys()][0] : null;
             const global = currency ? totals.get(currency) ?? { solde: new Prisma.Decimal(0), totalEntrees: new Prisma.Decimal(0), totalSorties: new Prisma.Decimal(0) } : null;

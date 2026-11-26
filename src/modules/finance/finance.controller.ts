@@ -28,6 +28,9 @@ import {
     FinanceService,
 } from './finance.service';
 import { FinancePermissionService } from './finance-permission.service';
+import { FinanceCancellationService } from './finance-cancellation.service';
+import { FinanceCancellationPermissionService } from './finance-cancellation-permission.service';
+import { CreateAnnulationDto } from './dto/create-annulation.dto';
 
 import {
     FinanceAttachmentsService,
@@ -64,11 +67,46 @@ export class FinanceController {
         private readonly financeAttachmentsService:
             FinanceAttachmentsService,
         private readonly financePermissions: FinancePermissionService,
+        private readonly cancellations: FinanceCancellationService,
+        private readonly cancellationPermissions: FinanceCancellationPermissionService,
     ) { }
 
     @Get('permissions')
-    getPermissions(@CurrentUser() user: CurrentUserPayload) {
-        return this.financePermissions.getFinancePermissions(user.role);
+    @Header('Cache-Control', 'private, no-store')
+    async getPermissions(@CurrentUser() user: CurrentUserPayload) {
+        // FINANCE F04.2 — the cancellation right is evaluated from the database (role, active,
+        // AUTH-02 principal), never inferred from general Finance access.
+        const cancellation = await this.cancellationPermissions.evaluate(user.id);
+        return { ...this.financePermissions.getFinancePermissions(user.role), canCancelFinancialOperation: cancellation.allowed };
+    }
+
+    // ============================================================
+    // ANNULATIONS (FINANCE F04.2 — contre-passation)
+    // ============================================================
+
+    @Get('annulations/apercu')
+    @Header('Cache-Control', 'private, no-store')
+    previewCancellation(@Query('cible') cible: string, @Query('id') id: string, @CurrentUser() user: CurrentUserPayload) {
+        return this.cancellations.preview(cible, id, user.id);
+    }
+
+    @Post('annulations')
+    @Header('Cache-Control', 'private, no-store')
+    cancel(@Body() dto: CreateAnnulationDto, @CurrentUser() user: CurrentUserPayload, @Headers('idempotency-key') requestKey?: string) {
+        return this.cancellations.cancel(dto, user.id, requestKey);
+    }
+
+    @Get('annulations')
+    @Header('Cache-Control', 'private, no-store')
+    listCancellations(
+        @CurrentUser() user: CurrentUserPayload,
+        @Query('dossierId') dossierId?: string,
+        @Query('auteurId') auteurId?: string,
+        @Query('du') du?: string,
+        @Query('au') au?: string,
+        @Query('limit') limit?: string,
+    ) {
+        return this.cancellations.list(user.id, { dossierId, auteurId, du, au, limit });
     }
 
     // ============================================================
@@ -126,11 +164,15 @@ export class FinanceController {
         @CurrentUser()
         user:
             CurrentUserPayload,
+
+        // FINANCE F04.7.1c.1 — required (UUID v4): one key = one account creation intention.
+        @Headers('idempotency-key') requestKey?: string,
     ) {
         return this.financeService.createCaisse(
             dto,
             user.id,
             user.role,
+            requestKey,
         );
     }
 
@@ -238,7 +280,9 @@ export class FinanceController {
         return this.financeService.createDossierExpense(dossierId, dto, user.id, user.role, requestKey);
     }
 
+    // FINANCE F03 — Idempotency-Key (UUID v4) required; see common/finance/idempotency.ts.
     @Post('mouvements')
+    @Header('Cache-Control', 'private, no-store')
     createMouvement(
         @Body()
         dto:
@@ -247,11 +291,14 @@ export class FinanceController {
         @CurrentUser()
         user:
             CurrentUserPayload,
+
+        @Headers('idempotency-key') requestKey?: string,
     ) {
-        return this.financeService.createMouvement(
+        return this.financeService.createManualMouvement(
             dto,
             user.id,
             user.role,
+            requestKey,
         );
     }
 

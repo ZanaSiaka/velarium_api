@@ -1,6 +1,6 @@
 import { UseGuards } from '@nestjs/common';
 import { FinancialDataGuard } from '../../common/guards/financial-data.guard';
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
 import { CurrentUser, CurrentUserPayload } from '../../common/decorators/current-user.decorator';
@@ -30,9 +30,10 @@ export class FacturesController {
     return this.facturesService.preview(dto);
   }
 
+  // FINANCE F03 — Idempotency-Key (UUID v4) required on both creations; see common/finance/idempotency.ts.
   @Post()
-  create(@Body() dto: CreateFactureDto, @CurrentUser() user: CurrentUserPayload) {
-    return this.facturesService.create(dto, user.id);
+  create(@Body() dto: CreateFactureDto, @CurrentUser() user: CurrentUserPayload, @Headers('idempotency-key') requestKey?: string) {
+    return this.facturesService.create(dto, user.id, requestKey);
   }
 
   @Post(':id/paiements')
@@ -40,7 +41,8 @@ export class FacturesController {
     @Param('id') id: string,
     @Body() dto: CreatePaiementDto,
     @CurrentUser() user: CurrentUserPayload,
+    @Headers('idempotency-key') requestKey?: string,
   ) {
-    return this.facturesService.addPaiement(id, dto, user.id);
+    return this.facturesService.addPaiement(id, dto, user.id, requestKey);
   }
 }

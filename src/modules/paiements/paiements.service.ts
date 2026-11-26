@@ -1,4 +1,5 @@
 import { DOSSIER_REFERENCE_SELECT } from '../../common/dossier-projections';
+import { BILLING_CASH_INCLUDE, isCancelledCash, paymentCancellation } from '../../common/finance/billing';
 import {
     Injectable,
 } from '@nestjs/common';
@@ -59,6 +60,11 @@ export class PaiementsService {
                                             true,
                                     },
                                 },
+
+                                // FINANCE F04.4 — cancellation state (same rule as billing.ts).
+                                contrePassation: BILLING_CASH_INCLUDE.contrePassation,
+
+                                annulationOrigine: BILLING_CASH_INCLUDE.annulationOrigine,
                             },
                         },
                     },
@@ -83,6 +89,9 @@ export class PaiementsService {
 
                         mouvementFinance: {
                             include: {
+                                // FINANCE F04.5 — cancellation state of the provision (same rule as payments).
+                                contrePassation: BILLING_CASH_INCLUDE.contrePassation,
+                                annulationOrigine: BILLING_CASH_INCLUDE.annulationOrigine,
                                 caisse: {
                                     select: {
                                         id:
@@ -187,6 +196,11 @@ export class PaiementsService {
                                         .caisse,
                             }
                             : null,
+
+                    // FINANCE F04.4 — kept in the list, flagged as cancelled.
+                    annule: isCancelledCash(paiement.mouvementFinance),
+
+                    annulation: paymentCancellation(paiement.mouvementFinance),
                 }),
             );
 
@@ -232,6 +246,10 @@ export class PaiementsService {
                             provision.dossier
                                 .reference,
                     },
+
+                    // FINANCE F04.5 — a cancelled provision stays listed with its cancellation metadata.
+                    annule: isCancelledCash(provision.mouvementFinance),
+                    annulation: paymentCancellation(provision.mouvementFinance),
 
                     facture:
                         provision.facture

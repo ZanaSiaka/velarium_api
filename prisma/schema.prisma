@@ -204,6 +204,10 @@ model User {
 
   imputationsProvisionCreees ImputationProvision[] @relation("ImputationProvisionCreatedBy")
 
+  imputationsProvisionRetirees ImputationProvision[] @relation("ImputationProvisionRetraitPar")
+
+  annulationsFinancieres AnnulationFinanciere[] @relation("AnnulationFinanciereAuteur")
+
   googleCalendarConnection GoogleCalendarConnection?
 
   invitationAuthority InvitationAuthority? @relation("InvitationPrincipal")
@@ -859,6 +863,16 @@ model Provision {
   @@index([datePaiement])
 }
 
+// FINANCE F04.5d — an imputation is never deleted: it is withdrawn logically (one-way transition).
+//   active = true  → imputation in force (counted by every financial reading);
+//   active = NULL  → imputation withdrawn (history only; dateRetrait, retraitParId, motifRetrait and
+//                    retraitId are then all set);
+//   active = false → FORBIDDEN (CHECK constraint).
+// @@unique([provisionId, factureId, active]): PostgreSQL treats NULLs as distinct, so at most ONE active
+// imputation per (provision, invoice) and any number of withdrawn ones. Manual SQL in migration
+// 20261126010000 (invisible to `prisma migrate diff`): CHECK constraints (states, positive amount),
+// immutability triggers (no DELETE, no reactivation, original data frozen) and the database guarantee
+// "sum of the active imputations <= provision amount".
 model ImputationProvision {
   id String @id @default(cuid())
 
@@ -872,15 +886,34 @@ model ImputationProvision {
 
   createdById String
 
-  provision Provision @relation(fields: [provisionId], references: [id], onDelete: Cascade)
+  // FINANCE F04.5d — Restrict (was Cascade): deleting a provision or an invoice must never erase imputations.
+  provision Provision @relation(fields: [provisionId], references: [id], onDelete: Restrict)
 
-  facture Facture @relation(fields: [factureId], references: [id], onDelete: Cascade)
+  facture Facture @relation(fields: [factureId], references: [id], onDelete: Restrict)
 
+  // Original author: required, ON DELETE RESTRICT (initial migration) and frozen by trigger.
   createdBy User @relation("ImputationProvisionCreatedBy", fields: [createdById], references: [id])
 
   createdAt DateTime @default(now())
 
-  @@unique([provisionId, factureId])
+  // FINANCE F04.5d — true = active, NULL = withdrawn, false = forbidden (see the model comment).
+  active Boolean? @default(true)
+
+  // Withdrawal metadata: all NULL while active, all set once withdrawn (CHECK).
+  dateRetrait DateTime?
+
+  retraitParId String?
+
+  retraitPar User? @relation("ImputationProvisionRetraitPar", fields: [retraitParId], references: [id], onDelete: Restrict)
+
+  // Normalised reason, 10 to 500 characters after trimming (CHECK).
+  motifRetrait String? @db.VarChar(500)
+
+  // Identifier of the withdrawal request (FINANCE F04.5d.2: "imputation-withdrawal-<Idempotency-Key>").
+  retraitId String? @unique
+
+  @@unique([provisionId, factureId, active])
+  @@index([retraitParId])
   @@index([provisionId])
   @@index([factureId])
   @@index([createdById])
@@ -1069,10 +1102,28 @@ model MouvementFinance {
 
   piecesJointes PieceJointeFinance[]
 
+  // FINANCE F04.2 — counter-entry (contre-passation). Set ONLY on the reversing movement: it points
+  // to the original (at most one reversal per original, enforced by @unique). Original rows are never
+  // modified; their cancellation is read through `contrePassation` / `annulationOrigine`.
+  contrePasseMouvementId String? @unique
+
+  contrePasseMouvement MouvementFinance? @relation("ContrePassation", fields: [contrePasseMouvementId], references: [id], onDelete: Restrict)
+
+  contrePassation MouvementFinance? @relation("ContrePassation")
+
+  // Cancellation that created this reversing movement (null for every ordinary movement).
+  annulationId String?
+
+  annulation AnnulationFinanciere? @relation("AnnulationContrePassations", fields: [annulationId], references: [id], onDelete: Restrict)
+
+  // Cancellation targeting this movement as the original operation.
+  annulationOrigine AnnulationFinanciere? @relation("AnnulationMouvementOrigine")
+
   createdAt DateTime @default(now())
 
   updatedAt DateTime @updatedAt
 
+  @@index([annulationId])
   @@index([caisseId])
   @@index([caisseDestinationId])
   @@index([userId])
@@ -1083,6 +1134,55 @@ model MouvementFinance {
   @@index([date])
   @@index([dossierId])
   @@index([moyenPaiement])
+}
+
+// FINANCE F04.2 — one cancellation per business operation. The original operation is kept; its
+// effect is neutralised by counter-entries linked here. F04.2–F04.3 handle MOUVEMENT, F04.4 PAIEMENT; later lots add
+// targets (PROVISION, IMPUTATION, FACTURE, FRAIS_OUVERTURE) to CibleAnnulation.
+// id = "cancellation-<Idempotency-Key>" (FINANCE F03 pattern). Manual SQL in the migration:
+// CHECK on the reason length.
+model AnnulationFinanciere {
+  id String @id
+
+  cible CibleAnnulation
+
+  cibleId String
+
+  motif String @db.VarChar(500)
+
+  auteurId String
+
+  auteur User @relation("AnnulationFinanciereAuteur", fields: [auteurId], references: [id], onDelete: Restrict)
+
+  // Accounting date of the counter-entries: server time at execution (D7), never back-dated.
+  dateEffet DateTime
+
+  mouvementOrigineId String? @unique
+
+  mouvementOrigine MouvementFinance? @relation("AnnulationMouvementOrigine", fields: [mouvementOrigineId], references: [id], onDelete: Restrict)
+
+  contrePassations MouvementFinance[] @relation("AnnulationContrePassations")
+
+  createdAt DateTime @default(now())
+
+  @@unique([cible, cibleId])
+  @@index([auteurId, createdAt])
+  @@index([createdAt])
+}
+
+enum CibleAnnulation {
+  MOUVEMENT
+
+  // FINANCE F04.4 — invoice payment: cibleId = Paiement.id, mouvementOrigineId = its
+  // MouvementFinance (mandatory, and checked against Paiement.mouvementFinanceId by a database
+  // trigger in migration 20261124010000). The payment row itself is never modified.
+  PAIEMENT
+
+  // FINANCE F04.5 — provision: cibleId = Provision.id, mouvementOrigineId = its cash movement
+  // (mandatory; checked against Provision.mouvementFinanceId and the absence of imputations by
+  // database triggers in migration 20261125010000). The provision row keeps no cancellation field:
+  // its state is derived from the counter-entry of its movement.
+  PROVISION
 }
 
 model RecuEncaissement {
@@ -1356,6 +1456,9 @@ enum SourceMouvementFinance {
   IMPOT_TAXE
 
   AUTRE
+
+  // FINANCE F04.2 — counter-entry written only by the cancellation engine (never manual).
+  CONTRE_PASSATION
 }
 
 enum TypeLigneFacture {

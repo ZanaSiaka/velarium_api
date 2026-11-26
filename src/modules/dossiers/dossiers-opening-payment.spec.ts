@@ -9,6 +9,8 @@ import { MoyenOperationCompte, Role } from '../../../generated/prisma/enums';
 jest.mock('../../prisma/prisma.service', () => ({ PrismaService: class {} }));
 jest.mock('../../../generated/prisma/client', () => jest.requireActual('../../../generated/prisma/enums'));
 
+const REQUEST_KEY = '3f1c2b8e-4a5d-4e6f-9a7b-1c2d3e4f5a6b';
+
 describe('DossiersService mandatory opening payment', () => {
   let service: DossiersService;
   let prisma: any;
@@ -40,7 +42,7 @@ describe('DossiersService mandatory opening payment', () => {
           recusEncaissement: writes.filter((w) => w.table === 'recu').map((w) => w.data),
         })),
       },
-      mouvementFinance: { create: create('mouvement') },
+      mouvementFinance: { findUnique: jest.fn().mockResolvedValue(null), create: create('mouvement') },
       fraisOuvertureDossier: { create: create('frais') },
       recuEncaissement: { count: jest.fn().mockResolvedValue(0), findUnique: jest.fn().mockResolvedValue(null), create: create('recu') },
     };
@@ -68,50 +70,50 @@ describe('DossiersService mandatory opening payment', () => {
 
   it.each([false, undefined, null, 'true', 1])('rejects an unconfirmed payment flag %p with HTTP 400', async (value) => {
     dto.fraisOuvertureRegles = value as any;
-    await expect(service.create(dto, 'encaisseur')).rejects.toMatchObject({ status: 400, message: expect.stringContaining('doivent être réglés') });
+    await expect(service.create(dto, 'encaisseur', REQUEST_KEY)).rejects.toMatchObject({ status: 400, message: expect.stringContaining('doivent être réglés') });
     expect(prisma.$transaction).not.toHaveBeenCalled();
     expect(committed).toEqual([]);
   });
   it.each([0, -1, NaN, Infinity])('rejects invalid amount %p before writes', async (amount) => {
     dto.montantFraisOuverture = amount;
-    await expect(service.create(dto, 'encaisseur')).rejects.toThrow(BadRequestException);
+    await expect(service.create(dto, 'encaisseur', REQUEST_KEY)).rejects.toThrow(BadRequestException);
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
   it.each(['caisseIdFraisOuverture', 'moyenPaiementFraisOuverture'])('requires %s', async (field) => {
     delete dto[field];
-    await expect(service.create(dto, 'encaisseur')).rejects.toThrow(BadRequestException);
+    await expect(service.create(dto, 'encaisseur', REQUEST_KEY)).rejects.toThrow(BadRequestException);
     expect(tx.dossier.create).not.toHaveBeenCalled();
   });
   it.each([null, { active: false }])('rejects a nonexistent or inactive caisse %p', async (caisse) => {
     tx.caisse.findUnique.mockResolvedValue(caisse);
-    await expect(service.create(dto, 'encaisseur')).rejects.toThrow(caisse ? BadRequestException : NotFoundException);
+    await expect(service.create(dto, 'encaisseur', REQUEST_KEY)).rejects.toThrow(caisse ? BadRequestException : NotFoundException);
     expect(tx.dossier.create).not.toHaveBeenCalled();
     expect(tx.mouvementFinance.create).not.toHaveBeenCalled();
   });
   it.each([MoyenOperationCompte.VIREMENT, MoyenOperationCompte.CARTE, MoyenOperationCompte.MOBILE_MONEY])('rejects unauthorized or legacy payment method %s', async (method) => {
     dto.moyenPaiementFraisOuverture = method;
-    await expect(service.create(dto, 'encaisseur')).rejects.toThrow(BadRequestException);
+    await expect(service.create(dto, 'encaisseur', REQUEST_KEY)).rejects.toThrow(BadRequestException);
     expect(tx.dossier.create).not.toHaveBeenCalled();
   });
   it('preserves the XOF restriction', async () => {
     tx.caisse.findUnique.mockResolvedValue({ active: true, devise: 'EUR' });
-    await expect(service.create(dto, 'encaisseur')).rejects.toThrow('doit être en XOF');
+    await expect(service.create(dto, 'encaisseur', REQUEST_KEY)).rejects.toThrow('doit être en XOF');
     expect(tx.dossier.create).not.toHaveBeenCalled();
   });
   it.each([Role.SECRETARIAT, Role.JURISTE, Role.AVOCAT_STAGIAIRE, Role.COLLABORATEUR_ASSOCIE, Role.ARCHIVISTE])('rejects encashment without finance permissions: %s', async (role) => {
     tx.user.findUnique.mockResolvedValue({ active: true, role });
-    await expect(service.create(dto, 'encaisseur')).rejects.toThrow(ForbiddenException);
+    await expect(service.create(dto, 'encaisseur', REQUEST_KEY)).rejects.toThrow(ForbiddenException);
     expect(tx.caisse.findUnique).not.toHaveBeenCalled();
     expect(tx.dossier.create).not.toHaveBeenCalled();
   });
   it.each([null, { active: false, role: Role.AVOCAT }])('rejects an absent or inactive encashment user %p', async (user) => {
     tx.user.findUnique.mockResolvedValue(user);
-    await expect(service.create(dto, 'encaisseur')).rejects.toThrow(ForbiddenException);
+    await expect(service.create(dto, 'encaisseur', REQUEST_KEY)).rejects.toThrow(ForbiddenException);
     expect(tx.dossier.create).not.toHaveBeenCalled();
   });
   it.each([Role.AVOCAT, Role.COMPTABLE])('records all linked entries atomically for %s', async (role) => {
     tx.user.findUnique.mockResolvedValue({ active: true, role });
-    const result = await service.create(dto, 'encaisseur');
+    const result = await service.create(dto, 'encaisseur', REQUEST_KEY);
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
     expect(committed.map((w) => w.table)).toEqual(['dossier', 'mouvement', 'frais', 'recu']);
     expect(tx.mouvementFinance.create).toHaveBeenCalledWith({ data: expect.objectContaining({ type: 'ENTREE', montant: 1000, caisseId: 'caisse', moyenPaiement: 'ESPECES', dossierId: 'dossier', userId: 'encaisseur' }) });
@@ -123,26 +125,26 @@ describe('DossiersService mandatory opening payment', () => {
   it('validates and deduplicates collaborators before creating the dossier', async () => {
     dto.collaborateurIds = ['a', 'a', 'b'];
     tx.user.findMany = jest.fn().mockResolvedValue([{ id: 'a' }, { id: 'b' }]);
-    await service.create(dto, 'encaisseur');
+    await service.create(dto, 'encaisseur', REQUEST_KEY);
     expect(tx.user.findMany).toHaveBeenCalledWith({ where: { id: { in: ['a', 'b'] } }, select: { id: true } });
     expect(tx.dossier.create).toHaveBeenCalledWith({ data: expect.objectContaining({ collaborateurs: { create: [{ userId: 'a' }, { userId: 'b' }] } }) });
   });
   it('rejects unknown collaborators before creating any entries', async () => {
     dto.collaborateurIds = ['missing'];
     tx.user.findMany = jest.fn().mockResolvedValue([]);
-    await expect(service.create(dto, 'encaisseur')).rejects.toThrow(NotFoundException);
+    await expect(service.create(dto, 'encaisseur', REQUEST_KEY)).rejects.toThrow(NotFoundException);
     expect(tx.dossier.create).not.toHaveBeenCalled();
     expect(committed).toEqual([]);
   });
   it('preserves default payment methods for legacy caisse configuration', async () => {
     const caisse = await tx.caisse.findUnique();
     tx.caisse.findUnique.mockResolvedValue({ ...caisse, moyensOperation: [] });
-    await service.create(dto, 'encaisseur');
+    await service.create(dto, 'encaisseur', REQUEST_KEY);
     expect(committed).toHaveLength(4);
   });
   it.each(['mouvementFinance', 'fraisOuvertureDossier', 'recuEncaissement'])('propagates %s failures to the transaction without committing partial writes', async (delegate) => {
     tx[delegate].create.mockRejectedValue(new Error('write failed'));
-    await expect(service.create(dto, 'encaisseur')).rejects.toThrow('write failed');
+    await expect(service.create(dto, 'encaisseur', REQUEST_KEY)).rejects.toThrow('write failed');
     expect(tx.dossier.create).toHaveBeenCalledTimes(1);
     expect(committed).toEqual([]);
     expect(log.log).not.toHaveBeenCalled();
@@ -160,7 +162,7 @@ describe('DossiersService mandatory opening payment', () => {
   it.each([undefined, null, '', '   '])('rejects creation with suspicion and empty declaration: %p', async (value) => {
     dto.kycSoupcon = true;
     dto.declarationSoupcon = value;
-    await expect(service.create(dto, 'encaisseur')).rejects.toThrow(BadRequestException);
+    await expect(service.create(dto, 'encaisseur', REQUEST_KEY)).rejects.toThrow(BadRequestException);
     expect(prisma.$transaction).not.toHaveBeenCalled();
     const errors = await validate(plainToInstance(CreateDossierDto, dto));
     expect(errors.map((e) => e.property)).toContain('declarationSoupcon');
@@ -169,7 +171,7 @@ describe('DossiersService mandatory opening payment', () => {
     dto.kycSoupcon = true;
     dto.declarationSoupcon = ' Declaration ';
     expect(await validate(plainToInstance(CreateDossierDto, dto))).toEqual([]);
-    await service.create(dto, 'encaisseur');
+    await service.create(dto, 'encaisseur', REQUEST_KEY);
     expect(tx.dossier.create).toHaveBeenCalledWith({ data: expect.objectContaining({ kycSoupcon: true, declarationSoupcon: 'Declaration' }) });
   });
   it('the DTO requires payment confirmation, account and method', async () => {

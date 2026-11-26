@@ -1,5 +1,10 @@
-import { isTreasuryConflict, lockTreasuryAccounts } from '../../common/finance/treasury';
-import { allocateBillingNumber, BILLING_CASH_INCLUDE } from '../../common/finance/billing';
+import { financeReadTransaction, isTreasuryConflict, lockTreasuryAccounts } from '../../common/finance/treasury';
+import { allocateBillingNumber, BILLING_CASH_INCLUDE, BILLING_INVOICE_INCLUDE, readInvoiceBalance } from '../../common/finance/billing';
+import { exactMoney } from '../../common/finance/financial-read';
+import { classifyOpeningFee, summarizeOpeningFees } from './opening-fee-read';
+import { readWithdrawnImputations, serializeImputationHistory } from '../../common/finance/imputation-history';
+import { readDossierLedger } from '../../common/finance/billing-tree-read';
+import { assertSameRequest, idempotentId, normalizedText, requireIdempotencyKey, sameMoney, sameOptionalDate } from '../../common/finance/idempotency';
 import { DOSSIER_PUBLIC_SELECT, DOSSIER_REFERENCE_SELECT } from '../../common/dossier-projections';
 import {
   BadRequestException,
@@ -88,130 +93,23 @@ export class DossiersService {
     role?: Role,
   ) {
     this.financePermissions.require(!!role && this.financePermissions.canViewFinance(role), 'Accès financier non autorisé.');
-    const dossier =
-      await this.prisma.dossier.findUnique({
-        where: {
-          id,
-        },
+    // FINANCE F04.7.2c — ONE targeted statement (billing-tree-read.ts): the dossier with its full client and
+    // exactly the inputs of readDossierFinance (same orders and active-imputation filter as before).
+    // FINANCE F04.7.2d — that statement and the history of the withdrawn imputations are read in ONE
+    // RepeatableRead snapshot (sequentially, on its transaction client); the calculations run after it.
+    const { dossier, history } = await financeReadTransaction(this.prisma, async tx => {
+      const ledger = await readDossierLedger(tx, id);
+      if (!ledger) {
+        throw new NotFoundException(
+          'Dossier introuvable.',
+        );
+      }
+      // FINANCE F04.5d — history of withdrawn imputations, read separately (never part of the totals).
+      return { dossier: ledger, history: await readWithdrawnImputations(tx, { dossierId: ledger.id }) };
+    });
 
-        include: {
-          client: true,
-
-          // ==========================================================
-          // FRAIS D'OUVERTURE
-          // ==========================================================
-
-          fraisOuverture: {
-            include: {
-              mouvementFinance: {
-                include: BILLING_CASH_INCLUDE,
-              },
-            },
-          },
-
-          // ==========================================================
-          // FACTURES
-          // ==========================================================
-
-          factures: {
-            orderBy: {
-              dateEmission:
-                'asc',
-            },
-
-            include: {
-              lignes: true,
-              paiements: {
-                include: { mouvementFinance: { include: BILLING_CASH_INCLUDE } },
-                orderBy: {
-                  datePaiement:
-                    'asc',
-                },
-              },
-
-              // Nouvelle architecture :
-              // imputations réellement appliquées
-              // aux factures.
-              imputationsProvision: {
-                select: {
-                  id: true,
-
-                  provisionId:
-                    true,
-
-                  factureId:
-                    true,
-
-                  montant:
-                    true,
-
-                  dateImputation:
-                    true,
-                },
-              },
-
-              // Anciennes provisions directement
-              // attachées à factureId.
-              provisions: {
-                select: {
-                  id: true,
-
-                  montant:
-                    true,
-
-                  factureId:
-                    true,
-                },
-              },
-            },
-          },
-
-          // ==========================================================
-          // PROVISIONS DU DOSSIER
-          // ==========================================================
-
-          provisions: {
-            orderBy: {
-              datePaiement:
-                'asc',
-            },
-
-            include: {
-              imputations: {
-                orderBy: {
-                  dateImputation:
-                    'asc',
-                },
-
-                select: {
-                  id: true,
-
-                  factureId:
-                    true,
-
-                  montant:
-                    true,
-
-                  dateImputation:
-                    true,
-                },
-              },
-
-              mouvementFinance: {
-                include: BILLING_CASH_INCLUDE,
-              },
-            },
-          },
-        },
-      });
-
-    if (!dossier) {
-      throw new NotFoundException(
-        'Dossier introuvable.',
-      );
-    }
-
-    const consolidation = readDossierFinance(dossier);
+    const consolidation = readDossierFinance({ ...dossier, client: { id: dossier.client.id, nom: dossier.client.nom } });
+    const imputationsRetirees = history.map(serializeImputationHistory);
     const operations = [
       ...consolidation.factures.flatMap(facture => facture.paiements.map(payment => ({
         ...payment, type: 'PAIEMENT' as const,
@@ -249,7 +147,7 @@ export class DossiersService {
     };
     return {
       dossier: { id: dossier.id, reference: dossier.reference, client: dossier.client },
-      ...legacyMontants, consolidation,
+      ...legacyMontants, consolidation, imputationsRetirees,
       operations: operations.map(operation => ({ ...operation, montant: legacyNumber(operation.montant) })),
     };
   }
@@ -304,13 +202,22 @@ export class DossiersService {
       || (targets.length === 0 && ['Dossier', 'RecuEncaissement'].includes(String(meta.modelName)));
   }
 
+  private isOpeningFeeKeyConflict(error: unknown): boolean {
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'P2002') return false;
+    const meta = 'meta' in error && error.meta && typeof error.meta === 'object' ? error.meta as { modelName?: unknown } : {};
+    // Without model metadata the retry is still safe: it is bounded and ends in the replay path or a 409.
+    return meta.modelName === undefined || meta.modelName === 'MouvementFinance';
+  }
+
   private async dossierTransaction<T>(work: (tx: Prisma.TransactionClient) => Promise<T>, retryNumbering = false): Promise<T> {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         return await this.prisma.$transaction(work, { isolationLevel: 'Serializable', maxWait: 10_000, timeout: 20_000 });
       } catch (error) {
         const serializationConflict = isTreasuryConflict(error);
-        if (!serializationConflict && !(retryNumbering && this.isNumberingConflict(error))) throw error;
+        // FINANCE F03 — a concurrent request with the same Idempotency-Key loses on the movement
+        // primary key: retry, then the replay path returns the committed dossier.
+        if (!serializationConflict && !(retryNumbering && (this.isNumberingConflict(error) || this.isOpeningFeeKeyConflict(error)))) throw error;
         if (attempt === 2) throw new ConflictException('Le dossier a été modifié ou créé simultanément. Veuillez réessayer.');
       }
     }
@@ -324,7 +231,12 @@ export class DossiersService {
   async create(
     dto: CreateDossierDto,
     userId: string,
+    rawKey?: unknown,
   ) {
+    // FINANCE F03 — the opening-fee cash movement id is `opening-fee-<key>`. The dossier keeps its
+    // usual id; a replay finds the movement, checks the request and returns its dossier unchanged.
+    const openingFeeMovementId = idempotentId('opening-fee', requireIdempotencyKey(rawKey));
+    let replayed = false;
 
     if (dto.fraisOuvertureRegles !== true) {
       throw new BadRequestException(
@@ -402,6 +314,22 @@ export class DossiersService {
 
           if (encaisseur.role !== Role.AVOCAT && (dto.kycSoupcon === true || dto.declarationSoupcon !== undefined)) {
             throw new ForbiddenException('Informations KYC réservées aux avocats actifs.');
+          }
+
+          replayed = false;
+          const existing = await tx.mouvementFinance.findUnique({ where: { id: openingFeeMovementId }, include: { dossier: true } });
+          if (existing) {
+            const dossierRow = existing.dossier;
+            assertSameRequest([
+              existing.userId === userId, !!dossierRow, dossierRow?.clientId === dto.clientId,
+              dossierRow?.avocatResponsableId === dto.avocatResponsableId, dossierRow?.natureAffaire === dto.natureAffaire,
+              dossierRow?.typeDossier === dto.typeDossier, sameMoney(existing.montant, dto.montantFraisOuverture),
+              existing.caisseId === dto.caisseIdFraisOuverture, existing.moyenPaiement === dto.moyenPaiementFraisOuverture,
+              existing.reference === normalizedText(dto.referencePaiementFraisOuverture),
+              sameOptionalDate(existing.date, dto.datePaiementFraisOuverture),
+            ]);
+            replayed = true;
+            return dossierRow!;
           }
 
           // ======================================================
@@ -819,6 +747,8 @@ export class DossiersService {
               .mouvementFinance
               .create({
                 data: {
+                  id: openingFeeMovementId,
+
                   type:
                     'ENTREE',
 
@@ -1012,6 +942,9 @@ export class DossiersService {
     // ============================================================
     // JOURNAL D'ACTIVITE
     // ============================================================
+
+    // FINANCE F03 — a replay returns the existing dossier without a second audit entry.
+    if (replayed) return this.findOne(dossier.id, userId);
 
     await this.activityLog.log({
       userId,
@@ -1241,298 +1174,67 @@ export class DossiersService {
 
   async findFraisOuverture(role?: Role) {
     this.financePermissions.require(!!role && this.financePermissions.canViewFinance(role) && this.financePermissions.canViewCaisses(role), 'Accès financier refusé.');
-    const frais =
-      await this.prisma
-        .fraisOuvertureDossier
-        .findMany({
-          orderBy: {
-            createdAt:
-              'desc',
-          },
-
-          include: {
-            dossier: {
-              select: {
-                ...DOSSIER_REFERENCE_SELECT,
-                client:
-                  true,
-
-                avocatResponsable: {
-                  select: {
-                    id:
-                      true,
-
-                    name:
-                      true,
-
-                    email:
-                      true,
-                  },
-                },
-              },
-            },
-
-            mouvementFinance: {
-              include: {
-                caisse:
-                  true,
-
-                recuEncaissement:
-                  true,
-              },
-            },
-
-            // ====================================================
-            // LEGACY
-            // ====================================================
-
-            facture: {
-              select: {
-                id:
-                  true,
-
-                numero:
-                  true,
-
-                statut:
-                  true,
-
-                montantTTC:
-                  true,
-
-                dateEmission:
-                  true,
-              },
-            },
-          },
-        });
-
-    const items =
-      frais.map(
-        (item) => ({
-          id:
-            item.id,
-
-          montant:
-            Number(
-              item.montant,
-            ),
-
-          statut:
-            item.statut,
-
-          statutAffichage:
-            item.statut ===
-              'PAYE'
-              ? 'PAYE'
-              : 'IMPAYE',
-
-          datePaiement:
-            item.datePaiement,
-
-          createdAt:
-            item.createdAt,
-
-          dossier: {
-            id:
-              item
-                .dossier.id,
-
-            reference:
-              item
-                .dossier
-                .reference,
-
-            natureAffaire:
-              item
-                .dossier
-                .natureAffaire,
-
-            statut:
-              item
-                .dossier
-                .statut,
-
-            client: {
-              id:
-                item
-                  .dossier
-                  .client.id,
-
-              nom:
-                item
-                  .dossier
-                  .client.nom,
-
-              type:
-                item
-                  .dossier
-                  .client.type,
-            },
-
-            avocatResponsable:
-              item
-                .dossier
-                .avocatResponsable,
-          },
-
-          encaissement:
-            item
-              .mouvementFinance
-              ? {
-                id:
-                  item
-                    .mouvementFinance
-                    .id,
-
-                moyenPaiement:
-                  item
-                    .mouvementFinance
-                    .moyenPaiement,
-
-                reference:
-                  item
-                    .mouvementFinance
-                    .reference,
-
-                compte: {
-                  id:
-                    item
-                      .mouvementFinance
-                      .caisse.id,
-
-                  nom:
-                    item
-                      .mouvementFinance
-                      .caisse.nom,
-
-                  type:
-                    item
-                      .mouvementFinance
-                      .caisse.type,
-                },
-
-                recu:
-                  item
-                    .mouvementFinance
-                    .recuEncaissement,
-              }
-              : null,
-
-          // Anciennes données seulement
-          facture:
-            item.facture
-              ? {
-                id:
-                  item
-                    .facture.id,
-
-                numero:
-                  item
-                    .facture.numero,
-
-                statut:
-                  item
-                    .facture.statut,
-
-                montantTTC:
-                  Number(
-                    item
-                      .facture
-                      .montantTTC,
-                  ),
-
-                dateEmission:
-                  item
-                    .facture
-                    .dateEmission,
-              }
-              : null,
-        }),
-      );
-
-    // ============================================================
-    // RESUME
-    // ============================================================
-
-    const montantTotal =
-      items.reduce(
-        (
-          total,
-          item,
-        ) =>
-          total +
-          item.montant,
-        0,
-      );
-
-    const montantEncaisse =
-      items
-        .filter(
-          (item) =>
-            item.statut ===
-            'PAYE',
-        )
-        .reduce(
-          (
-            total,
-            item,
-          ) =>
-            total +
-            item.montant,
-          0,
-        );
-
-    const montantImpayes =
-      items
-        .filter(
-          (item) =>
-            item.statut !==
-            'PAYE',
-        )
-        .reduce(
-          (
-            total,
-            item,
-          ) =>
-            total +
-            item.montant,
-          0,
-        );
-
-    const nombrePayes =
-      items.filter(
-        (item) =>
-          item.statut ===
-          'PAYE',
-      ).length;
-
-    const nombreImpayes =
-      items.filter(
-        (item) =>
-          item.statut !==
-          'PAYE',
-      ).length;
-
-    return {
-      resume: {
-        montantTotal,
-
-        montantEncaisse,
-
-        montantImpayes,
-
-        nombreTotal:
-          items.length,
-
-        nombrePayes,
-
-        nombreImpayes,
+    // Scope unchanged: every opening fee, newest first (the route has no filter nor pagination).
+    const frais = await this.prisma.fraisOuvertureDossier.findMany({
+      orderBy: { createdAt: 'desc' },
+      include: {
+        dossier: { select: { ...DOSSIER_REFERENCE_SELECT, client: true, avocatResponsable: { select: { id: true, name: true, email: true } } } },
+        // FINANCE F04.6.1 — the cash movement with the relations recognizedCash needs (BILLING_CASH_INCLUDE).
+        mouvementFinance: { include: BILLING_CASH_INCLUDE },
+        // Legacy integration in an invoice.
+        facture: { select: { id: true, numero: true, statut: true, montantTTC: true, dateEmission: true } },
       },
-
+    });
+    // FINANCE F04.6.1 — settlement of the integrating invoices: SAME reading rule as every invoice
+    // (readInvoiceBalance), one query for all of them; never inferred from the PAYE status of the fee.
+    const invoiceIds = frais.map(row => row.factureId).filter((id): id is string => !!id);
+    const invoices = invoiceIds.length ? await this.prisma.facture.findMany({ where: { id: { in: invoiceIds } }, include: BILLING_INVOICE_INCLUDE }) : [];
+    const readings = new Map(invoices.map(invoice => {
+      const balance = readInvoiceBalance(invoice);
+      const reglee = balance.totalRegle === null || balance.solde === null ? null : balance.solde === '0.00';
+      return [invoice.id, { dossierId: invoice.dossierId, reglee,
+        feeLines: invoice.lignes.filter(line => line.type === 'FRAIS_OUVERTURE_DOSSIER').map(line => exactMoney(line.montant)) }];
+    }));
+    const items = frais.map(item => {
+      const classification = classifyOpeningFee(item, item.factureId ? readings.get(item.factureId) ?? null : null);
+      const cash = item.mouvementFinance;
+      return {
+        id: item.id,
+        montant: Number(item.montant),
+        montantExact: exactMoney(item.montant),
+        statut: item.statut,
+        statutAffichage: item.statut === 'PAYE' ? 'PAYE' : 'IMPAYE',
+        // FINANCE F04.6.1 — how the obligation was settled (cash vs invoice), and why a row must be checked.
+        reglement: classification.reglement,
+        motifVerification: classification.motif,
+        datePaiement: item.datePaiement,
+        createdAt: item.createdAt,
+        dossier: {
+          id: item.dossier.id, reference: item.dossier.reference, natureAffaire: item.dossier.natureAffaire, statut: item.dossier.statut,
+          client: { id: item.dossier.client.id, nom: item.dossier.client.nom, type: item.dossier.client.type },
+          avocatResponsable: item.dossier.avocatResponsable,
+        },
+        encaissement: cash ? {
+          id: cash.id, moyenPaiement: cash.moyenPaiement, reference: cash.reference,
+          montantExact: exactMoney(cash.montant), devise: cash.caisse.devise,
+          compte: { id: cash.caisse.id, nom: cash.caisse.nom, type: cash.caisse.type },
+          recu: cash.recuEncaissement,
+        } : null,
+        // Legacy data only.
+        facture: item.facture ? {
+          id: item.facture.id, numero: item.facture.numero, statut: item.facture.statut,
+          montantTTC: Number(item.facture.montantTTC), montantTTCExact: exactMoney(item.facture.montantTTC),
+          dateEmission: item.facture.dateEmission,
+          reglee: readings.get(item.facture.id)?.reglee ?? null,
+        } : null,
+      };
+    });
+    return {
+      resume: summarizeOpeningFees(items.map(item => ({ montantExact: item.montantExact, statut: item.statut, reglement: item.reglement, factureId: item.facture?.id ?? null }))),
       items,
     };
   }
+
 
   // ============================================================
   // ARCHIVAGE

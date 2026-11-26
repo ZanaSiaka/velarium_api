@@ -3,6 +3,7 @@ import {
   Controller,
   Get,
   Header,
+  Headers,
   Param,
   Patch,
   Post,
@@ -93,15 +94,18 @@ export class DossiersController {
   // CRÉATION
   // ============================================================
 
+  // FINANCE F03 — Idempotency-Key (UUID v4) required: creation encashes the opening fee.
   @Header('Cache-Control', 'private, no-store')
   @Post()
   create(
     @Body() dto: CreateDossierDto,
     @CurrentUser() user: CurrentUserPayload,
+    @Headers('idempotency-key') requestKey?: string,
   ) {
     return this.dossiersService.create(
       dto,
       user.id,
+      requestKey,
     )
   }
 

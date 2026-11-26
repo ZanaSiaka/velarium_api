@@ -29,6 +29,9 @@ import {
 import {
     S3Module,
 } from '../../common/s3/s3.module';
+import { InvitationAuthorityCoreModule } from '../auth/invitations/invitation-authority-core.module';
+import { FinanceCancellationService } from './finance-cancellation.service';
+import { FinanceCancellationPermissionService } from './finance-cancellation-permission.service';
 
 @Module({
     imports: [
@@ -44,6 +47,9 @@ import {
          * la même infrastructure Cloudflare R2.
          */
         S3Module,
+
+        // FINANCE F04.2 — read-only use of the AUTH-02 principal (InvitationAuthorizationService).
+        InvitationAuthorityCoreModule,
     ],
 
     controllers: [
@@ -56,6 +62,10 @@ import {
         FinancePermissionService,
 
         FinanceAttachmentsService,
+
+        FinanceCancellationService,
+
+        FinanceCancellationPermissionService,
     ],
 
     exports: [

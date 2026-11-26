@@ -1,8 +1,9 @@
-import { BILLING_INVOICE_INCLUDE, readInvoiceBalance } from '../../common/finance/billing';
+import { ACTIVE_PAYMENT_WHERE, readInvoiceBalance } from '../../common/finance/billing';
+import { readIssuedInvoices } from '../../common/finance/dashboard-read';
 import { sumMoney } from '../../common/finance/financial-read';
-import { readTreasuryAccounts } from '../../common/finance/treasury';
+import { financeReadTransaction, readTreasuryAccounts } from '../../common/finance/treasury';
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { FactureStatut, Prisma, Role, TypeMouvementFinance } from '../../../generated/prisma/client';
+import { Prisma, Role, SourceMouvementFinance, TypeMouvementFinance } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { FinancePermissionService } from '../finance/finance-permission.service';
 
@@ -43,55 +44,75 @@ export class DashboardService {
     const canViewCaisses = canViewFinance && this.permissions.canViewCaisses(role);
     const canViewMouvements = canViewFinance && this.permissions.canViewMouvements(role);
     const capabilities = { canViewFinance, canViewCaisses, canViewMouvements };
-    const [clientsTotal, clientsActifs, dossiersActifs, echeancesSemaine] = await Promise.all([
-      this.prisma.client.count({ where: { createdAt: { gte: startDate, lte: endDate } } }),
-      this.prisma.client.count({ where: { createdAt: { gte: startDate, lte: endDate }, dossiers: { some: { statut: 'EN_COURS' } } } }),
-      this.prisma.dossier.count({ where: { statut: 'EN_COURS' } }),
-      this.prisma.evenement.count({ where: { start: { gte: now, lte: new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000) } } }),
-    ]);
+    // FINANCE F04.7.2d — ONE RepeatableRead snapshot for EVERY figure of the answer (operational counts
+    // included), read SEQUENTIALLY on its transaction client: no Promise.all on that connection, no read
+    // through the global client, no nested transaction (readTreasuryAccounts and readIssuedInvoices receive
+    // the same client). Access is decided before (role capabilities, no database read): a profile without
+    // Finance capabilities reads the operational counts only, in the same kind of snapshot.
+    const sevenDaysLater = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const optional = async <T>(enabled: boolean, read: () => Promise<T[]>): Promise<T[]> => (enabled ? read() : []);
+    const snapshot = await financeReadTransaction(this.prisma, async tx => {
+      const clientsTotal = await tx.client.count({ where: { createdAt: { gte: startDate, lte: endDate } } });
+      const clientsActifs = await tx.client.count({ where: { createdAt: { gte: startDate, lte: endDate }, dossiers: { some: { statut: 'EN_COURS' } } } });
+      const dossiersActifs = await tx.dossier.count({ where: { statut: 'EN_COURS' } });
+      const echeancesSemaine = await tx.evenement.count({ where: { start: { gte: now, lte: sevenDaysLater } } });
+      const counts = { clientsTotal, clientsActifs, dossiersActifs, echeancesSemaine };
+      // No financial query or secondary projection for users without Finance capabilities.
+      if (!canViewFinance) return { counts, finance: null };
+      // FINANCE F04.7.2b — entries and exits from ONE read split by type; issued invoices from ONE targeted
+      // statement (invoiceJsonSql, exactly the inputs of readInvoiceBalance).
+      const flows = await optional(canViewMouvements, () => tx.mouvementFinance.findMany({
+        where: { type: { in: [TypeMouvementFinance.ENTREE, TypeMouvementFinance.SORTIE] }, date: { gte: startDate, lte: endDate } },
+        select: { type: true, montant: true, date: true, source: true, caisse: { select: { devise: true } } },
+      }));
+      const paiementsLegacy = await optional(canViewMouvements, () => tx.paiement.findMany({
+        where: { mouvementFinanceId: null, datePaiement: { gte: startDate, lte: endDate } },
+        select: { montant: true, datePaiement: true },
+      }));
+      const provisionsLegacy = await optional(canViewMouvements, () => tx.provision.findMany({
+        where: { mouvementFinanceId: null, datePaiement: { gte: startDate, lte: endDate } },
+        select: { montant: true, datePaiement: true },
+      }));
+      const caisses = await optional(canViewCaisses, () => readTreasuryAccounts(tx));
+      const factures = await readIssuedInvoices(tx);
+      const paiements = await optional(canViewMouvements, () => tx.paiement.findMany({
+        // FINANCE F04.4 — "derniers paiements": payments in force only (same rule as billing.ts).
+        where: { datePaiement: { gte: startDate, lte: endDate }, ...ACTIVE_PAYMENT_WHERE },
+        orderBy: { datePaiement: 'desc' }, take: 7,
+        select: { id: true, montant: true, datePaiement: true,
+          facture: { select: { numero: true, client: { select: { nom: true } } } } },
+      }));
+      return { counts, finance: { flows, paiementsLegacy, provisionsLegacy, caisses, factures, paiements } };
+    });
+    const { clientsTotal, clientsActifs, dossiersActifs, echeancesSemaine } = snapshot.counts;
     const operational = {
       dossiersActifs, echeancesSemaine,
       clients: { total: clientsTotal, actifs: clientsActifs, inactifs: clientsTotal - clientsActifs },
       periode: { startDate: startDate.toISOString(), endDate: endDate.toISOString() },
       permissions: capabilities,
     };
-    // No financial query or secondary projection for users without Finance capabilities.
-    if (!canViewFinance) return operational;
-
-    const [entrees, sorties, paiementsLegacy, provisionsLegacy, caisses, factures, paiements] = await Promise.all([
-      canViewMouvements ? this.prisma.mouvementFinance.findMany({
-        where: { type: TypeMouvementFinance.ENTREE, date: { gte: startDate, lte: endDate } },
-        select: { montant: true, date: true, caisse: { select: { devise: true } } },
-      }) : [],
-      canViewMouvements ? this.prisma.mouvementFinance.findMany({
-        where: { type: TypeMouvementFinance.SORTIE, date: { gte: startDate, lte: endDate } },
-        select: { montant: true, date: true, caisse: { select: { devise: true } } },
-      }) : [],
-      canViewMouvements ? this.prisma.paiement.findMany({
-        where: { mouvementFinanceId: null, datePaiement: { gte: startDate, lte: endDate } },
-        select: { montant: true, datePaiement: true },
-      }) : [],
-      canViewMouvements ? this.prisma.provision.findMany({
-        where: { mouvementFinanceId: null, datePaiement: { gte: startDate, lte: endDate } },
-        select: { montant: true, datePaiement: true },
-      }) : [],
-      canViewCaisses ? this.prisma.$transaction(tx => readTreasuryAccounts(tx), { isolationLevel: 'RepeatableRead' }) : [],
-      this.prisma.facture.findMany({ where: { statut: { not: FactureStatut.BROUILLON } }, include: BILLING_INVOICE_INCLUDE }),
-      canViewMouvements ? this.prisma.paiement.findMany({
-        where: { datePaiement: { gte: startDate, lte: endDate } },
-        orderBy: { datePaiement: 'desc' }, take: 7,
-        select: { id: true, montant: true, datePaiement: true,
-          facture: { select: { numero: true, client: { select: { nom: true } } } } },
-      }) : [],
-    ]);
+    if (!snapshot.finance) return operational;
+    const { flows, paiementsLegacy, provisionsLegacy, caisses, factures, paiements } = snapshot.finance;
+    const movements: (typeof flows)[number][] = flows;
+    const entrees = movements.filter(row => row.type === TypeMouvementFinance.ENTREE);
+    const sorties = movements.filter(row => row.type === TypeMouvementFinance.SORTIE);
 
     // Preserve the existing historical inclusion rules; reconciliation belongs to F3.
+    // FINANCE F04.2 — a counter-entry is not a receipt or an expense: the reversal of an entry (a
+    // SORTIE) is a negative receipt, the reversal of an exit (an ENTREE) a negative expense, dated on
+    // its own effective date. +180 000 then its reversal → receipts 0, expenses 0.
+    const reversal = (row: { source: SourceMouvementFinance }) => row.source === SourceMouvementFinance.CONTRE_PASSATION;
+    const negative = (row: { date: Date; montant: Prisma.Decimal }) => ({ date: row.date, montant: new Prisma.Decimal(row.montant).negated() });
     const cashIn = [
-      ...entrees.map(row => ({ date: row.date, montant: row.montant })),
+      ...entrees.filter(row => !reversal(row)).map(row => ({ date: row.date, montant: row.montant })),
+      ...sorties.filter(reversal).map(negative),
       ...paiementsLegacy.map(row => ({ date: row.datePaiement, montant: row.montant })),
       ...provisionsLegacy.map(row => ({ date: row.datePaiement, montant: row.montant })),
     ];
-    const cashOut = sorties.map(row => ({ date: row.date, montant: row.montant }));
+    const cashOut = [
+      ...sorties.filter(row => !reversal(row)).map(row => ({ date: row.date, montant: row.montant })),
+      ...entrees.filter(reversal).map(negative),
+    ];
     const accountCurrencies = new Set(caisses.map(row => row.devise));
     const deviseSolde = !caisses.length ? 'XOF' : accountCurrencies.size === 1 && /^[A-Z]{3}$/.test(caisses[0].devise) ? caisses[0].devise : null;
     const balances: Awaited<ReturnType<typeof readTreasuryAccounts>> = caisses;

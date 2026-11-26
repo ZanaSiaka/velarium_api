@@ -1,4 +1,5 @@
-import { BILLING_CASH_INCLUDE, BILLING_INVOICE_INCLUDE, BILLING_PROVISION_INCLUDE } from '../../common/finance/billing';
+import { isCancelledCash, paymentCancellation } from '../../common/finance/billing';
+import { readClientLedger } from '../../common/finance/billing-tree-read';
 import { sumMoney } from '../../common/finance/financial-read';
 import { readDossierFinance } from '../dossiers/dossier-finance-read';
 import { DOSSIER_PUBLIC_SELECT } from '../../common/dossier-projections';
@@ -44,14 +45,11 @@ export class ClientsService {
   }
 
   async getLivrePaiements(id: string) {
-    const client = await this.prisma.client.findUnique({ where: { id }, include: { dossiers: {
-      orderBy: { createdAt: 'asc' }, include: {
-        factures: { include: BILLING_INVOICE_INCLUDE },
-        provisions: { include: BILLING_PROVISION_INCLUDE },
-        fraisOuverture: { include: { mouvementFinance: { include: BILLING_CASH_INCLUDE } } },
-      },
-    } } });
-    if (!client) throw new NotFoundException('Client introuvable.');
+    // FINANCE F04.7.2c — ONE targeted statement (billing-tree-read.ts): exactly the inputs of
+    // readDossierFinance and of the operations below, for every dossier of the client (same orders).
+    const ledger = await readClientLedger(this.prisma, id);
+    if (!ledger) throw new NotFoundException('Client introuvable.');
+    const client = { ...ledger.client, dossiers: ledger.dossiers };
     const ledgers = client.dossiers.map(dossier => readDossierFinance({ ...dossier, client: { id: client.id, nom: client.nom } }));
     const total = (key: keyof (typeof ledgers)[number]['montants']) => sumMoney(ledgers.map(row => row.montants[key]));
     const montants = { totalFacture: total('totalFacture'), totalPaiements: total('totalPaiements'),
@@ -65,10 +63,14 @@ export class ClientsService {
         id: payment.id, type: 'PAIEMENT', date: payment.datePaiement, montant: payment.montant.toNumber(), montantExact: payment.montant.toFixed(2),
         moyenPaiement: payment.moyenPaiement, note: payment.note, dossier: { id: dossier.id, reference: dossier.reference },
         facture: { id: facture.id, numero: facture.numero, montantTTC: facture.montantTTC.toNumber() },
+        // FINANCE F04.4 — kept in the history, excluded from the totals (computed by readDossierFinance).
+        annule: isCancelledCash(payment.mouvementFinance), annulation: paymentCancellation(payment.mouvementFinance),
       }))),
       ...dossier.provisions.map(provision => ({
         id: provision.id, type: 'PROVISION', date: provision.datePaiement, montant: provision.montant.toNumber(), montantExact: provision.montant.toFixed(2),
         moyenPaiement: provision.moyenPaiement, note: provision.note, dossier: { id: dossier.id, reference: dossier.reference }, facture: null,
+        // FINANCE F04.5 — kept in the history, excluded from the totals (computed by readDossierFinance).
+        annule: isCancelledCash(provision.mouvementFinance), annulation: paymentCancellation(provision.mouvementFinance),
       })),
     ]).sort((a, b) => a.date.getTime() - b.date.getTime());
     return { client: { id: client.id, nom: client.nom, email: client.email, telephone: client.telephone },

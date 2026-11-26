@@ -1,12 +1,14 @@
-import { BillingCash, readInvoiceBalance, recognizedCash } from '../../common/finance/billing';
-import { MoneyValue, exactMoney, readProvisionBalance, remainingMoney, sumMoney } from '../../common/finance/financial-read';
+import { BillingCash, isCancelledCash, paymentCancellation, readInvoiceBalance, recognizedCash } from '../../common/finance/billing';
+import { MoneyValue, activeImputations, exactMoney, readProvisionBalance, sumMoney } from '../../common/finance/financial-read';
 
 type Receipt = { id: string; numero: string; dateEmission: Date; montant: MoneyValue; type: string; dossierId: string };
 type Movement = BillingCash & { id: string; moyenPaiement?: string | null; caisse: { devise: string }; recuEncaissement: Receipt | null };
 type Provision = {
   id: string; dossierId: string; montant: MoneyValue; factureId: string | null; datePaiement: Date;
   moyenPaiement: string | null; note: string | null; mouvementFinanceId: string | null;
-  mouvementFinance: Movement | null; imputations: { factureId: string; montant: MoneyValue }[];
+  // FINANCE F04.5d — ACTIVE imputations only (callers filter with ACTIVE_IMPUTATION_WHERE).
+  mouvementFinance: Movement | null;
+  imputations: { id: string; factureId: string; montant: MoneyValue; dateImputation: Date; createdBy: { id: string; name: string } | null; active?: boolean | null }[];
 };
 type Payment = {
   id: string; montant: MoneyValue; datePaiement: Date; moyenPaiement: string | null;
@@ -17,7 +19,7 @@ type Invoice = {
   montantHT?: MoneyValue; montantTVA?: MoneyValue;
   lignes?: { montant: MoneyValue; quantite: MoneyValue; prixUnitaire: MoneyValue }[];
   paiements: Payment[]; provisions: { id: string }[];
-  imputationsProvision: { provisionId: string; montant: MoneyValue }[];
+  imputationsProvision: { provisionId: string; montant: MoneyValue }[]; // active only (F04.5d)
 };
 type Fee = {
   id: string; montant: MoneyValue; statut: string; datePaiement: Date | null; createdAt: Date;
@@ -48,7 +50,7 @@ export function readDossierFinance(dossier: DossierFinanceInput) {
   for (const row of dossier.provisions) {
     const balance = balances.get(row.id)!;
     if (balance.avertissement) warnings.add(`Provision historique : ${balance.avertissement}`);
-    if ((row.factureId && !invoiceIds.has(row.factureId)) || row.imputations.some(item => !invoiceIds.has(item.factureId))) {
+    if ((row.factureId && !invoiceIds.has(row.factureId)) || activeImputations(row.imputations).some(item => !invoiceIds.has(item.factureId))) {
       balance.montantImpute = null; balance.montantDisponible = null;
       balance.mode = 'AMBIGUE';
       balance.avertissement = 'Une affectation vise une facture hors du dossier : vérification nécessaire.';
@@ -69,12 +71,16 @@ export function readDossierFinance(dossier: DossierFinanceInput) {
   if (duplicatedCash) warnings.add('Un même mouvement est référencé par plusieurs écritures métier : les agrégats potentiellement doublonnés sont indisponibles.');
 
   const factures = dossier.factures.map(invoice => {
+    // FINANCE F04.4 — cancelled payments stay listed (with their cancellation) but are excluded from
+    // every total by readInvoiceBalance; `encaissementConfirme` describes the original encashment.
     const paiements = invoice.paiements.map(payment => ({
       id: payment.id, date: payment.datePaiement, montant: exactMoney(payment.montant),
       devise: currency(payment.mouvementFinance), moyenPaiement: payment.mouvementFinance?.moyenPaiement ?? payment.moyenPaiement,
       note: payment.note, facture: { id: invoice.id, numero: invoice.numero },
       recu: receipt(payment.mouvementFinance),
-      encaissementConfirme: recognizedCash(payment.montant, payment.mouvementFinance, dossier.id, 'PAIEMENT_FACTURE') !== null,
+      encaissementConfirme: recognizedCash(payment.montant, payment.mouvementFinance, dossier.id, 'PAIEMENT_FACTURE', { includeCancelled: true }) !== null,
+      annule: isCancelledCash(payment.mouvementFinance),
+      annulation: paymentCancellation(payment.mouvementFinance),
     }));
     const balance = readInvoiceBalance({
       ...invoice, dossierId: dossier.id,
@@ -93,13 +99,19 @@ export function readDossierFinance(dossier: DossierFinanceInput) {
     moyenPaiement: row.mouvementFinance?.moyenPaiement ?? row.moyenPaiement,
     recu: receipt(row.mouvementFinance),
     encaissementConfirme: recognizedCash(row.montant, row.mouvementFinance, dossier.id, 'PROVISION') !== null,
-    imputations: row.imputations.map(item => ({ factureId: item.factureId, montant: exactMoney(item.montant) })),
+    // FINANCE F04.5 — cancelled provisions stay listed (initial amount kept), never counted as active.
+    annule: isCancelledCash(row.mouvementFinance), annulation: paymentCancellation(row.mouvementFinance),
+    // FINANCE F04.5d — real imputation id (target of the future withdrawal) and its original author/date.
+    imputations: activeImputations(row.imputations).map(item => ({ id: item.id, factureId: item.factureId, montant: exactMoney(item.montant),
+      dateImputation: item.dateImputation, auteur: item.createdBy })),
   }));
   const totalPaiements = sumMoney(factures.map(row => row.totalPaiementsReconnu));
-  const totalProvisionsEncaissees = sumMoney(dossier.provisions.map(row => recognizedCash(row.montant, row.mouvementFinance, dossier.id, 'PROVISION')));
+  // FINANCE F04.5 — cancelled provisions are removed BEFORE summing (their cash and its counter-entry
+  // net to zero in the treasury; here they are simply not an active encashment).
+  const totalProvisionsEncaissees = sumMoney(dossier.provisions.filter(row => !isCancelledCash(row.mouvementFinance)).map(row => recognizedCash(row.montant, row.mouvementFinance, dossier.id, 'PROVISION')));
   const totalProvisions = currenciesKnown ? sumMoney(provisions.map(row => row.montantImpute)) : null;
   const totalProvisionsDisponibles = currenciesKnown ? sumMoney(provisions.map(row => row.montantDisponible)) : null;
-  const totalProvisionsImputees = currenciesKnown ? sumMoney(dossier.provisions.flatMap(row => row.imputations.map(item => exactMoney(item.montant)))) : null;
+  const totalProvisionsImputees = currenciesKnown ? sumMoney(dossier.provisions.flatMap(row => activeImputations(row.imputations).map(item => exactMoney(item.montant)))) : null;
   const totalProvisionsLegacy = currenciesKnown ? sumMoney(provisions.filter(row => row.factureId !== null).map(row => row.montantImpute)) : null;
   const fee = dossier.fraisOuverture;
   const linkedInvoice = fee?.factureId ? factures.find(row => row.id === fee.factureId) : undefined;
