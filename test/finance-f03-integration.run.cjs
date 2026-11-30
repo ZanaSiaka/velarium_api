@@ -16,8 +16,9 @@ if (!bin || !fs.existsSync(path.join(bin, process.platform === 'win32' ? 'initdb
   process.exit(2)
 }
 const testFile = (process.argv[2] || 'test/finance-f03-integration.pg.ts').replace(/\\/g, '/')
-if (!/^test\/finance-[a-z0-9-]+\.pg\.ts$/.test(testFile) || !fs.existsSync(path.resolve(__dirname, '..', testFile))) {
-  console.error('Test file must be an existing test/finance-<name>.pg.ts')
+// DEV-01.2: the authentication suites (test/auth-<name>.pg.ts) reuse the same disposable cluster.
+if (!/^test\/(finance|auth)-[a-z0-9-]+\.pg\.ts$/.test(testFile) || !fs.existsSync(path.resolve(__dirname, '..', testFile))) {
+  console.error('Test file must be an existing test/finance-<name>.pg.ts or test/auth-<name>.pg.ts')
   process.exit(2)
 }
 // Port configurable: Windows may reserve dynamic TCP port ranges (Hyper-V/WinNAT), e.g. 55340-55439.
@@ -50,7 +51,13 @@ try {
   if (env.DATABASE_URL !== `postgresql://postgres@127.0.0.1:${PORT}/velarium_f03_test`) throw new Error('Unexpected target')
   run(process.execPath, [path.join(root, 'node_modules/prisma/build/index.js'), 'migrate', 'deploy'])
   run(process.execPath, [path.join(root, 'node_modules/prisma/build/index.js'), 'migrate', 'diff', '--from-config-datasource', '--to-schema', 'prisma/schema.prisma', '--exit-code'])
-  run(process.execPath, ['--import', 'tsx', '--test', '--test-concurrency=1', testFile])
+  // DEV-01.4: HTTP suites (test/auth-*-http.pg.ts) boot real NestJS modules, whose dependency injection
+  // needs decorator metadata: tsx/esbuild does not emit it, ts-node (transpile-only, already installed) does.
+  if (/^test\/auth-[a-z0-9-]+-http\.pg\.ts$/.test(testFile)) {
+    run(process.execPath, ['-r', 'ts-node/register', '--test', '--test-concurrency=1', testFile], { env: { ...env, TS_NODE_TRANSPILE_ONLY: 'true' } })
+  } else {
+    run(process.execPath, ['--import', 'tsx', '--test', '--test-concurrency=1', testFile])
+  }
   code = 0
 } catch (error) {
   console.error(String(error && error.message || error))

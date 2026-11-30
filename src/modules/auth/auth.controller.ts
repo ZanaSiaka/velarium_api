@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, HttpCode, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, Headers, HttpCode, Post, Req, UseFilters, UseGuards } from '@nestjs/common';
 import { AuthRateLimit, AuthRateLimitGuard } from './auth-rate-limit.guard';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
@@ -11,11 +11,16 @@ import { ChangePasswordDto } from './dto/change-password.dto';
 import { ForgotPasswordDto } from './dto/forgot-password.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { Enable2faDto } from './dto/enable-2fa.dto';
+import { LoginChallengeDto, VerifyLoginOtpDto } from './dto/login-otp.dto';
+import { AuthHttpExceptionFilter } from './two-factor/auth-http-errors';
+import { Auth2faRequiredGuard, AttestedRequest, ClientIpAttestationGuard } from './two-factor/two-factor-guards';
+import { TwoFactorLoginService } from './two-factor/two-factor-login.service';
 
 @ApiTags('auth')
 @Controller('auth')
+@UseFilters(AuthHttpExceptionFilter)
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(private readonly authService: AuthService, private readonly twoFactor: TwoFactorLoginService) {}
 
   @Public()
   @Post('register')
@@ -23,15 +28,74 @@ export class AuthController {
     return this.authService.register(dto);
   }
 
+  /**
+   * LEGACY mode: unchanged password-only login (JWT). REQUIRED mode (DEV-01.4): attested client IP,
+   * persistent limits, credentials, then challenge + OTP e-mail; the response NEVER contains a token.
+   * The in-memory limiter applies to the legacy login only (`legacyOnly`).
+   */
   @Public()
   @HttpCode(200)
   @Post('login')
   @Header('Cache-Control', 'private, no-store')
-  @UseGuards(AuthRateLimitGuard)
-  @AuthRateLimit({ action: 'login', windowMs: 300_000, ip: 30, identity: 10 })
-  login(@Body() dto: LoginDto) {
+  @UseGuards(AuthRateLimitGuard, ClientIpAttestationGuard)
+  @AuthRateLimit({ action: 'login', windowMs: 300_000, ip: 30, identity: 10, legacyOnly: true })
+  login(@Body() dto: LoginDto, @Req() request: AttestedRequest) {
+    if (this.authService.twoFactorRequired) return this.twoFactor.login(dto, request.attestedClientIp as string);
     return this.authService.login(dto);
   }
+
+  // ------------------------------------------------------------------ DEV-01.4 — OTP step (REQUIRED mode only, 404 otherwise)
+
+  @Public()
+  @HttpCode(200)
+  @Post('login/verify')
+  @Header('Cache-Control', 'private, no-store')
+  @UseGuards(Auth2faRequiredGuard, ClientIpAttestationGuard)
+  verifyLogin(@Body() dto: VerifyLoginOtpDto, @Req() request: AttestedRequest) {
+    return this.twoFactor.verify(dto.challenge, dto.code, request.attestedClientIp as string);
+  }
+
+  @Public()
+  @HttpCode(200)
+  @Post('login/resend')
+  @Header('Cache-Control', 'private, no-store')
+  @UseGuards(Auth2faRequiredGuard, ClientIpAttestationGuard)
+  resendLogin(@Body() dto: LoginChallengeDto, @Req() request: AttestedRequest) {
+    return this.twoFactor.resend(dto.challenge, request.attestedClientIp as string);
+  }
+
+  @Public()
+  @HttpCode(204)
+  @Post('login/abandon')
+  @Header('Cache-Control', 'private, no-store')
+  @UseGuards(Auth2faRequiredGuard, ClientIpAttestationGuard)
+  async abandonLogin(@Body() dto: LoginChallengeDto, @Req() request: AttestedRequest) {
+    await this.twoFactor.abandon(dto.challenge, request.attestedClientIp as string);
+  }
+
+  @Public()
+  @HttpCode(200)
+  @Post('login/status')
+  @Header('Cache-Control', 'private, no-store')
+  @UseGuards(Auth2faRequiredGuard, ClientIpAttestationGuard)
+  loginStatus(@Body() dto: LoginChallengeDto, @Req() request: AttestedRequest) {
+    return this.twoFactor.status(dto.challenge, request.attestedClientIp as string);
+  }
+
+  /**
+   * DEV-01.4 — server logout of the current session (REQUIRED mode). Verifies the bearer itself so a
+   * repeated call answers 204 without side effect. LEGACY mode: no server session exists → 204 no-op
+   * (new tables never read).
+   */
+  @Public()
+  @HttpCode(204)
+  @Post('logout')
+  @Header('Cache-Control', 'private, no-store')
+  async logout(@Headers('authorization') authorization: string | undefined) {
+    if (this.authService.twoFactorRequired) await this.twoFactor.logout(authorization);
+  }
+
+  // ------------------------------------------------------------------ unchanged routes
 
   @Public()
   @HttpCode(200)
@@ -69,6 +133,8 @@ export class AuthController {
   ) {
     return this.authService.changePassword(user.id, dto);
   }
+
+  // Historical TOTP routes: unchanged in LEGACY mode, 403 TOTP_RETIRED in REQUIRED mode (DEV-01.4).
 
   @ApiBearerAuth()
   @Post('2fa/setup')

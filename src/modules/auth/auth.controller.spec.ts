@@ -1,6 +1,7 @@
 ﻿import { Test, TestingModule } from '@nestjs/testing';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
+import { TwoFactorLoginService } from './two-factor/two-factor-login.service';
 
 describe('AuthController', () => {
   let controller: AuthController;
@@ -10,7 +11,8 @@ describe('AuthController', () => {
     login.mockReset();
     const module: TestingModule = await Test.createTestingModule({
       controllers: [AuthController],
-      providers: [{ provide: AuthService, useValue: { login } }],
+      // DEV-01.4: LEGACY mode (twoFactorRequired false) delegates to the historical login.
+      providers: [{ provide: AuthService, useValue: { login, twoFactorRequired: false } }, { provide: TwoFactorLoginService, useValue: {} }],
     }).compile();
     controller = module.get<AuthController>(AuthController);
   });
@@ -23,7 +25,7 @@ describe('AuthController', () => {
     const dto = { email: 'user@example.com', password: 'password' };
     const response = { accessToken: 'test-token' };
     login.mockResolvedValue(response);
-    await expect(controller.login(dto)).resolves.toEqual(response);
+    await expect(controller.login(dto, {} as never)).resolves.toEqual(response);
     expect(login).toHaveBeenCalledWith(dto);
   });
 });

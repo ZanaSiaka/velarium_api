@@ -219,6 +219,11 @@ model User {
   userInvitationsAccepted UserInvitation[] @relation("InvitationActivatedUser")
   invitationSecurityEvents InvitationSecurityEvent[] @relation("InvitationEventActor")
   invitationSecuritySubjects InvitationSecurityEvent[] @relation("InvitationEventSubject")
+
+  // DEV-01.2 — relations inverses virtuelles uniquement : aucune colonne ajoutée à "User".
+  loginChallenges LoginChallenge[] @relation("UserLoginChallenges")
+  authSessions AuthSession[] @relation("UserAuthSessions")
+  authSecurityEvents AuthSecurityEvent[] @relation("UserAuthSecurityEvents")
 }
 
 // Specialized invitation authority; no role or capability is assigned by default.
@@ -430,6 +435,160 @@ model PasswordResetToken {
   expires DateTime
 
   @@unique([identifier, token])
+}
+
+// ============================================================================
+// DEV-01.2 — Fondations de la 2FA e-mail obligatoire. PRÉPARÉES, NON BRANCHÉES :
+// le parcours de connexion actif n'utilise pas encore ces modèles.
+// Contraintes SQL complémentaires (CHECK, index partiel, triggers) : migration
+// 20261130000000_add_login_otp_foundations, non représentables par Prisma.
+// ============================================================================
+
+enum LoginChallengeStatus {
+  PENDING
+  CONSUMED
+  LOCKED
+  EXPIRED
+  REVOKED
+}
+
+enum LoginChallengeEndReason {
+  VERIFIED
+  ATTEMPTS_EXHAUSTED
+  EXPIRED
+  SUPERSEDED
+  ABANDONED
+  ACCOUNT_INACTIVE
+  CREDENTIALS_CHANGED
+  DELIVERY_FAILED
+}
+
+// Challenge OTP de connexion. Ni le code ni la référence publique ne sont stockés :
+// empreinte HMAC du code (clé serveur dédiée) et SHA-256 de la référence à 256 bits.
+// Index partiel manuel "LoginChallenge_one_pending_per_user" (userId) WHERE status = 'PENDING'.
+model LoginChallenge {
+  id String @id
+  userId String
+  user User @relation("UserLoginChallenges", fields: [userId], references: [id], onDelete: Restrict)
+  referenceHash String @unique @db.VarChar(64)
+  codeHmac String @db.VarChar(64)
+  codeVersion Int @default(1)
+  keyVersion Int
+  // HMAC (clé dédiée) de l'identité, de l'e-mail canonique et du hash de mot de passe à la
+  // création : tout changement d'e-mail ou de mot de passe rend le challenge inutilisable.
+  bindingTag String @db.VarChar(64)
+  status LoginChallengeStatus @default(PENDING)
+  endReason LoginChallengeEndReason?
+  failedAttempts Int @default(0)
+  resendCount Int @default(0)
+  createdAt DateTime
+  lastSentAt DateTime
+  codeExpiresAt DateTime
+  expiresAt DateTime
+  consumedAt DateTime?
+  revokedAt DateTime?
+  endedAt DateTime?
+  updatedAt DateTime @updatedAt
+  sessions AuthSession[]
+  securityEvents AuthSecurityEvent[]
+
+  @@unique([id, userId])
+  @@index([userId, createdAt])
+  @@index([status, expiresAt])
+}
+
+enum AuthSessionRevocationReason {
+  LOGOUT
+  PASSWORD_CHANGED
+  EMAIL_CHANGED
+  ACCOUNT_DEACTIVATED
+  ADMIN_REVOKED
+  SECURITY_DEPLOYMENT
+}
+
+// Session serveur révocable (futur claim "sid"). Aucun JWT stocké. Créée uniquement à
+// partir d'un challenge CONSUMED du MÊME utilisateur (clé étrangère composite + trigger).
+model AuthSession {
+  id String @id
+  userId String
+  user User @relation("UserAuthSessions", fields: [userId], references: [id], onDelete: Restrict)
+  challengeId String @unique
+  challenge LoginChallenge @relation(fields: [challengeId, userId], references: [id, userId], onDelete: Restrict)
+  otpVerifiedAt DateTime
+  createdAt DateTime
+  expiresAt DateTime
+  revokedAt DateTime?
+  revokedReason AuthSessionRevocationReason?
+  securityEvents AuthSecurityEvent[]
+
+  @@index([userId, revokedAt, expiresAt])
+  @@index([expiresAt])
+}
+
+enum AuthSecurityEventType {
+  LOGIN_REJECTED
+  CHALLENGE_CREATED
+  OTP_SEND_REQUESTED
+  OTP_SEND_ACCEPTED   // DEV-01.3 — accepted by Brevo for sending (NOT proof of delivery)
+  OTP_SEND_FAILED
+  OTP_SEND_UNCERTAIN  // DEV-01.3 — acceptance can be neither confirmed nor ruled out
+  OTP_RESEND_REJECTED // DEV-01.3 — resend refused (cooldown or limit)
+  OTP_CODE_REISSUED
+  OTP_VERIFICATION_FAILED
+  CHALLENGE_LOCKED
+  CHALLENGE_EXPIRED
+  CHALLENGE_REVOKED
+  OTP_VERIFIED
+  SESSION_CREATED
+  SESSION_REVOKED
+  LOGOUT
+  SESSIONS_REVOKED_ALL
+}
+
+// DEV-01.4 (D-03/D-08, validé) — portée d'une limite de débit persistante.
+enum AuthRateLimitScope {
+  PASSWORD_FAILURE_ACCOUNT_IP
+  PASSWORD_FAILURE_ACCOUNT
+  CHALLENGE_CREATION_ACCOUNT
+  OTP_SEND_ACCOUNT
+  OTP_FAILURE_ACCOUNT
+  LOGIN_ATTEMPT_IP
+  CHALLENGE_CREATION_IP
+  OTP_VERIFY_IP
+  OTP_RESEND_IP
+}
+
+// DEV-01.4 — occurrences comptées par fenêtre glissante. keyTag = HMAC (clé OTP dérivée) de
+// l'identité canonique, de l'utilisateur ou de l'IP : ni e-mail ni IP en clair. Table technique
+// purgeable (entrées > fenêtre), sans clé étrangère, distincte du journal de sécurité immuable.
+model AuthRateLimitHit {
+  id BigInt @id @default(autoincrement())
+  scope AuthRateLimitScope
+  keyTag String @db.VarChar(64)
+  occurredAt DateTime
+
+  @@index([scope, keyTag, occurredAt])
+  @@index([occurredAt])
+}
+
+// Journal de sécurité de l'authentification. Append-only au niveau SQL (UPDATE/DELETE/TRUNCATE
+// refusés), horodatage imposé par PostgreSQL. Aucun secret, mot de passe, code, JWT, e-mail ou IP.
+model AuthSecurityEvent {
+  id String @id @default(cuid())
+  type AuthSecurityEventType
+  occurredAt DateTime @default(now())
+  userId String?
+  user User? @relation("UserAuthSecurityEvents", fields: [userId], references: [id], onDelete: Restrict)
+  challengeId String?
+  challenge LoginChallenge? @relation(fields: [challengeId], references: [id], onDelete: Restrict)
+  sessionId String?
+  session AuthSession? @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  reason String? @db.VarChar(64)
+
+  @@index([userId, occurredAt])
+  @@index([challengeId])
+  @@index([sessionId])
+  @@index([type, occurredAt])
 }
 
 model Client {

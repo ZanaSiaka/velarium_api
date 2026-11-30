@@ -1,4 +1,7 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { AUTH_2FA_MODE, Auth2faMode } from '../auth/login-security/auth-2fa-mode';
+import { AuthSessionService } from '../auth/login-security/auth-session.service';
+import { LoginChallengeService } from '../auth/login-security/login-challenge.service';
 import { Prisma, Role } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { InvitationAuthorizationService } from '../auth/invitations/invitation-authorization.service';
@@ -21,7 +24,14 @@ type Context = Readonly<{ tx: Prisma.TransactionClient; capabilities: Invitation
  */
 @Injectable()
 export class UserAdministrationService {
-  constructor(private readonly prisma: PrismaService, private readonly authorization: InvitationAuthorizationService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly authorization: InvitationAuthorizationService,
+    // DEV-01.4 — mandatory 2FA: deactivation also revokes sessions and challenges (REQUIRED mode only).
+    @Inject(AUTH_2FA_MODE) private readonly mode: Auth2faMode,
+    private readonly challenges: LoginChallengeService,
+    private readonly sessions: AuthSessionService,
+  ) {}
 
   private run<T>(actorId: string, targetId: string, mutate: (context: Context) => Promise<T>) {
     return invitationTransaction(this.prisma, async tx => {
@@ -72,6 +82,12 @@ export class UserAdministrationService {
       const user = await tx.user.update({ where: { id: target.id }, data: { active: false }, select: PUBLIC_USER_SELECT });
       await this.event(tx, 'USER_DEACTIVATED', actorId, target.id, capabilities.authorityVersion);
       const revoked = await revokeInvitationCapabilitiesOf(tx, { userId: target.id, actorId, currentAuthorityVersion: capabilities.authorityVersion, pending });
+      // DEV-01.4 — same transaction, target row already FOR UPDATE (lock order User → LoginChallenge → AuthSession).
+      // A later reactivation restores NO session: a new OTP login is required.
+      if (this.mode === 'REQUIRED') {
+        await this.challenges.revokeAllForUser(target.id, 'ACCOUNT_INACTIVE', tx);
+        await this.sessions.revokeAllForUser(target.id, 'ACCOUNT_DEACTIVATED', tx);
+      }
       return { user, ...revoked };
     });
   }
