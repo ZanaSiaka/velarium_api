@@ -431,6 +431,11 @@ export class FinanceService {
         );
 
         const where: Prisma.MouvementFinanceWhereInput = {};
+        // UI-02.2.1: the dossier expense projection is not the general movement history.
+        // Keep cancelled business expenses, but never classify a payment/provision reversal as an expense.
+        const dossierExpenses = !!options?.dossierId && options.type === 'SORTIE' && options.avecTotaux === true;
+        if (dossierExpenses) where.source = { not: SourceMouvementFinance.CONTRE_PASSATION };
+
         if (options?.categorie) {
             if (!Object.values(CategorieFinance).includes(options.categorie as CategorieFinance)) throw new BadRequestException('Catégorie financière invalide.');
             where.categorie = options.categorie as CategorieFinance;
@@ -600,7 +605,12 @@ export class FinanceService {
         const totals = new Map<string, Prisma.Decimal>();
         let sansDevise = 0;
         for (const row of mouvements) {
-            if (row.source === SourceMouvementFinance.CONTRE_PASSATION || row.contrePassation) continue;
+            if (row.source === SourceMouvementFinance.CONTRE_PASSATION || row.contrePassation) {
+                // A known-currency expense cancelled in full has a confirmed zero total, not an absent total.
+                const currency = row.caisse.devise?.trim();
+                if (dossierExpenses && currency && !totals.has(currency)) totals.set(currency, new Prisma.Decimal(0));
+                continue;
+            }
             const devise = row.caisse.devise?.trim();
             if (!devise) { sansDevise++; continue; }
             totals.set(devise, (totals.get(devise) ?? new Prisma.Decimal(0)).plus(row.montant));
