@@ -52,8 +52,9 @@ export const TREE_MODELS = {
   Facture: spec(
     'Facture',
     Prisma.FactureScalarFieldEnum,
-    ['montantHT', 'tauxTVA', 'montantTVA', 'montantTTC'],
-    ['dateEmission', 'dateEcheance', 'createdAt', 'updatedAt'],
+    // DEV-04.4 — tauxAffichage / tauxAffichageAt: optional indicative display currency (never an amount).
+    ['montantHT', 'tauxTVA', 'montantTVA', 'montantTTC', 'tauxAffichage'],
+    ['dateEmission', 'dateEcheance', 'createdAt', 'updatedAt', 'tauxAffichageAt'],
   ),
   LigneFacture: spec(
     'LigneFacture',

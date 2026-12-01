@@ -1,9 +1,11 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { FactureStatut, MoyenOperationCompte, Prisma, TypeLigneFacture } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { CABINET_INFO } from '../../config/cabinet.config';
-import { CreateFactureDto } from './dto/create-facture.dto';
+import { CorrectionTauxAffichageDto, CreateFactureDto } from './dto/create-facture.dto';
+import { FinanceCancellationPermissionService } from '../finance/finance-cancellation-permission.service';
+import { DisplaySetting, displayEquivalent, displaySetting, sameDisplay } from './facture-display-currency';
 import { CreatePaiementDto } from './dto/create-paiement.dto';
 import { financeReadTransaction, lockTreasuryAccounts, treasuryTransaction } from '../../common/finance/treasury';
 import { readWithdrawnImputations, serializeImputationHistory } from '../../common/finance/imputation-history';
@@ -26,7 +28,13 @@ function allowedMethods(type: string, configured: MoyenOperationCompte[]) {
 
 @Injectable()
 export class FacturesService {
-  constructor(private readonly prisma: PrismaService, private readonly activityLog: ActivityLogService) {}
+  /**
+   * DEV-04.4 — the display-rate correction right is the financial cancellation right (COMPTABLE or AUTH-02
+   * principal responsible). Optional so that existing direct constructions keep working: when absent, every
+   * correction is refused (403) — never silently allowed.
+   */
+  constructor(private readonly prisma: PrismaService, private readonly activityLog: ActivityLogService,
+    @Optional() private readonly correctionPermissions?: FinanceCancellationPermissionService) {}
 
   // FINANCE F04.7.2c — the same BILLING_INVOICE_INCLUDE trees, read in ONE statement (billing-tree-read.ts)
   // instead of one Prisma statement per relation level; serialisation and rules unchanged.
@@ -38,13 +46,17 @@ export class FacturesService {
   async findOne(id: string) {
     // FINANCE F04.7.2d — the invoice tree (active imputations included) and the history of the withdrawn
     // imputations come from ONE RepeatableRead snapshot, read sequentially on its transaction client.
-    const { row, history } = await financeReadTransaction(this.prisma, async tx => {
-      const tree = await readInvoiceTree(tx, id);
-      if (!tree) throw new NotFoundException('Facture introuvable.');
-      // FINANCE F04.5d — withdrawn imputations: history read separately, never part of the amounts.
-      return { row: tree, history: await readWithdrawnImputations(tx, { factureIds: [id] }) };
-    });
-    return { ...serializeBillingInvoice(row), imputationsProvisionRetirees: history.map(serializeImputationHistory) };
+    return financeReadTransaction(this.prisma, tx => this.readDetailed(tx, id));
+  }
+
+  /** Detailed invoice (findOne shape), read sequentially on one transaction client. */
+  private async readDetailed(tx: Prisma.TransactionClient, id: string) {
+    const tree = await readInvoiceTree(tx, id);
+    if (!tree) throw new NotFoundException('Facture introuvable.');
+    // FINANCE F04.5d — withdrawn imputations: history read separately, never part of the amounts.
+    const history = await readWithdrawnImputations(tx, { factureIds: [id] });
+    return { ...serializeBillingInvoice(tree), imputationsProvisionRetirees: history.map(serializeImputationHistory),
+      correctionsTauxAffichage: await readDisplayRateCorrections(tx, id) };
   }
 
   private async calculate(tx: Prisma.TransactionClient, dto: CreateFactureDto) {
@@ -78,9 +90,11 @@ export class FacturesService {
   }
 
   async preview(dto: CreateFactureDto) {
+    const display = displaySetting(dto.deviseAffichage, dto.tauxAffichage);
     return this.prisma.$transaction(async tx => {
       const result = await this.calculate(tx, dto);
-      return { montantHT: result.ht.toFixed(2), montantTVA: result.tax.toFixed(2), montantTTC: result.ttc.toFixed(2), tauxTVA: String(CABINET_INFO.tauxTVA),
+      return { affichage: display && { indicatif: true, devise: display.devise, taux: display.taux.toFixed(6), montantTTCEquivalent: displayEquivalent(result.ttc, display.taux) },
+        montantHT: result.ht.toFixed(2), montantTVA: result.tax.toFixed(2), montantTTC: result.ttc.toFixed(2), tauxTVA: String(CABINET_INFO.tauxTVA),
         fraisOuverture: result.includeFee ? result.fee!.montant.toFixed(2) : '0.00',
         lignes: result.lines.map(row => ({ type: row.type, description: row.description, quantite: row.quantite.toFixed(2), prixUnitaire: row.prixUnitaire.toFixed(2), montant: row.montant.toFixed(2) })) };
     }, { isolationLevel: 'RepeatableRead' });
@@ -92,10 +106,11 @@ export class FacturesService {
    */
   async create(dto: CreateFactureDto, userId: string, rawKey?: unknown) {
     const id = idempotentId('invoice', requireIdempotencyKey(rawKey));
+    const display = displaySetting(dto.deviseAffichage, dto.tauxAffichage);
     return treasuryTransaction(this.prisma, async tx => {
       const existing = await tx.facture.findUnique({ where: { id }, include: { lignes: true } });
       if (existing) {
-        const author = await tx.activityLog.findFirst({ where: { entityType: 'Facture', entityId: id, action: 'FACTURE_CREEE' }, select: { userId: true } });
+        const author = await tx.activityLog.findFirst({ where: { entityType: 'Facture', entityId: id, action: 'FACTURE_CREEE' }, select: { userId: true, metadata: true } });
         const lines = existing.lignes.filter(line => line.type === TypeLigneFacture.HONORAIRES);
         const requested = dto.lignes ?? [];
         assertSameRequest([
@@ -103,6 +118,9 @@ export class FacturesService {
           sameOptionalDate(existing.dateEcheance, dto.dateEcheance), lines.length === requested.length,
           // Lines are created in request order; compare as multisets to stay independent of read order.
           sameLines(lines, requested),
+          // DEV-04.4 — compared with the setting AT CREATION (audit entry), not the current one: a later
+          // correction must not turn the replay of the original request into a conflict.
+          sameDisplay(creationDisplay(author?.metadata), display),
         ]);
         return serializeBillingInvoice(await this.invoiceTree(tx, id));
       }
@@ -114,13 +132,15 @@ export class FacturesService {
         dossierId: result.dossier.id, clientId: result.dossier.clientId, source: 'DOSSIER', sourceLibelle: 'Facture du dossier ' + result.dossier.reference,
         dateEcheance: result.due, montantHT: result.ht, montantTVA: result.tax, montantTTC: result.ttc, tauxTVA: CABINET_INFO.tauxTVA,
         note: dto.note?.trim() || null, mentionRCCM: CABINET_INFO.rccm, mentionNCC: CABINET_INFO.ncc,
+        ...(display && { deviseAffichage: display.devise, tauxAffichage: display.taux, tauxAffichageAt: new Date(), tauxAffichageParId: userId }),
         lignes: { create: result.lines },
       } });
       if (result.includeFee && result.fee) await tx.fraisOuvertureDossier.update({ where: { id: result.fee.id }, data: { statut: 'FACTURE', factureId: created.id } });
       await this.activityLog.log({ userId, action: 'FACTURE_CREEE', entityType: 'Facture', entityId: created.id, dossierId: created.dossierId,
         metadata: { numero, montantHTExact: result.ht.toFixed(2), montantTVAExact: result.tax.toFixed(2), montantTTCExact: result.ttc.toFixed(2), devise: 'XOF',
           montantHT: result.ht.toNumber(), montantTVA: result.tax.toNumber(), montantTTC: result.ttc.toNumber(),
-          fraisOuvertureInclus: result.includeFee, montantFraisOuverture: result.includeFee ? result.fee!.montant.toNumber() : 0 } }, tx);
+          fraisOuvertureInclus: result.includeFee, montantFraisOuverture: result.includeFee ? result.fee!.montant.toNumber() : 0,
+          deviseAffichage: display?.devise ?? null, tauxAffichage: display?.taux.toFixed(6) ?? null } }, tx);
       return serializeBillingInvoice(await this.invoiceTree(tx, created.id));
     }, true);
   }
@@ -185,6 +205,91 @@ export class FacturesService {
   }
 
   /**
+   * DEV-04.4 — last rate FIXED in the cabinet per display currency (creation or correction, any author),
+   * PROPOSED to the user, never imposed. Every rate ever fixed is either a correction's new rate, the current
+   * rate of an uncorrected invoice, or the creation rate recorded as "ancien" by the FIRST correction of an
+   * invoice (dated at the invoice creation) — so a later withdrawal or replacement never hides it.
+   */
+  async derniersTauxAffichage() {
+    const rows = await this.prisma.$queryRaw<{ devise: string; taux: Prisma.Decimal; fixeLe: Date }[]>`
+      SELECT DISTINCT ON (t.devise) t.devise, t.taux, t."fixeLe"
+      FROM (
+        SELECT f."deviseAffichage"::text AS devise, f."tauxAffichage" AS taux, f."tauxAffichageAt" AS "fixeLe", f."id" AS ref
+        FROM "Facture" f WHERE f."deviseAffichage" IS NOT NULL
+        UNION ALL
+        SELECT c."nouvelleDevise"::text, c."nouveauTaux", c."createdAt", c."id"
+        FROM "FactureCorrectionTauxAffichage" c WHERE c."nouvelleDevise" IS NOT NULL
+        UNION ALL
+        SELECT c."ancienneDevise"::text, c."ancienTaux", f."createdAt", f."id"
+        FROM "FactureCorrectionTauxAffichage" c JOIN "Facture" f ON f."id" = c."factureId"
+        WHERE c."ancienneDevise" IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM "FactureCorrectionTauxAffichage" p
+            WHERE p."factureId" = c."factureId" AND (p."createdAt", p."id") < (c."createdAt", c."id"))
+      ) t
+      ORDER BY t.devise, t."fixeLe" DESC, t.ref DESC`;
+    const latest = (devise: string) => {
+      const row = rows.find(item => item.devise === devise);
+      return row ? { taux: new Prisma.Decimal(row.taux).toFixed(6), fixeLe: row.fixeLe } : null;
+    };
+    return { indicatif: true, deviseComptable: 'XOF', EUR: latest('EUR'), USD: latest('USD') };
+  }
+
+  /**
+   * DEV-04.4 — corrects, adds or withdraws the indicative display currency of an invoice. Atomic: the
+   * append-only correction (old / new value, reason, author, date) and the invoice update are written in the
+   * same Serializable transaction, after the invoice lock. Id `display-rate-correction-<key>`: a replay returns
+   * the invoice without a second correction. No amount, payment, provision, balance or status is touched.
+   */
+  async corrigerTauxAffichage(id: string, dto: CorrectionTauxAffichageDto, userId: string, rawKey?: unknown) {
+    const correctionId = idempotentId('display-rate-correction', requireIdempotencyKey(rawKey));
+    if (dto?.deviseAffichage === undefined) throw new BadRequestException('Devise d’affichage requise : EUR, USD, ou null pour la retirer.');
+    if (dto.deviseAffichage === null && dto.tauxAffichage !== undefined && dto.tauxAffichage !== null)
+      throw new BadRequestException('Le retrait de la devise d’affichage ne comporte pas de taux.');
+    const requested: DisplaySetting = dto.deviseAffichage === null ? null : displaySetting(dto.deviseAffichage, dto.tauxAffichage);
+    const motif = typeof dto.motif === 'string' ? dto.motif.trim() : '';
+    if (motif.length < 5 || motif.length > 500) throw new BadRequestException('Motif de correction requis (5 à 500 caractères).');
+    return treasuryTransaction(this.prisma, async tx => {
+      const permission = this.correctionPermissions ? await this.correctionPermissions.evaluate(userId, tx) : { allowed: false };
+      if (!permission.allowed) throw new ForbiddenException('Correction du taux d’affichage réservée au rôle COMPTABLE et au responsable principal.');
+      const existing = await tx.factureCorrectionTauxAffichage.findUnique({ where: { id: correctionId } });
+      if (existing) {
+        assertSameRequest([existing.auteurId === userId, existing.factureId === id, existing.motif === motif,
+          sameDisplay({ deviseAffichage: existing.nouvelleDevise, tauxAffichage: existing.nouveauTaux }, requested)]);
+        return this.correctionResult(tx, id, correctionId);
+      }
+      await lockBillingRows(tx, 'facture', [id]);
+      const invoice = await tx.facture.findUnique({ where: { id }, select: { id: true, numero: true, dossierId: true, deviseAffichage: true, tauxAffichage: true } });
+      if (!invoice) throw new NotFoundException('Facture introuvable.');
+      if (sameDisplay(invoice, requested)) throw new BadRequestException('Correction sans effet : la facture a déjà cette devise et ce taux d’affichage.');
+      const now = new Date();
+      await tx.factureCorrectionTauxAffichage.create({ data: {
+        id: correctionId, factureId: id, ancienneDevise: invoice.deviseAffichage, ancienTaux: invoice.tauxAffichage,
+        nouvelleDevise: requested?.devise ?? null, nouveauTaux: requested?.taux ?? null, motif, auteurId: userId, createdAt: now,
+      } });
+      await tx.facture.update({ where: { id }, data: requested
+        ? { deviseAffichage: requested.devise, tauxAffichage: requested.taux, tauxAffichageAt: now, tauxAffichageParId: userId }
+        : { deviseAffichage: null, tauxAffichage: null, tauxAffichageAt: null, tauxAffichageParId: null } });
+      await this.activityLog.log({ userId, action: 'FACTURE_TAUX_AFFICHAGE_CORRIGE', entityType: 'Facture', entityId: id, dossierId: invoice.dossierId,
+        metadata: { numero: invoice.numero, correctionId, operation: !invoice.deviseAffichage ? 'AJOUT' : requested ? 'CORRECTION' : 'RETRAIT',
+          ancienneDevise: invoice.deviseAffichage, ancienTaux: invoice.tauxAffichage?.toFixed(6) ?? null,
+          nouvelleDevise: requested?.devise ?? null, nouveauTaux: requested?.taux.toFixed(6) ?? null } }, tx);
+      return this.correctionResult(tx, id, correctionId);
+    }, true);
+  }
+
+  /**
+   * DEV-04.4a — response of a correction and of its replay: the invoice in its CURRENT state (as every Finance
+   * replay) plus `correctionTauxAffichage`, the correction identified by the key, so the original call and a replay
+   * made after a later correction both describe the same correction unambiguously.
+   */
+  private async correctionResult(tx: Prisma.TransactionClient, id: string, correctionId: string) {
+    const detail = await this.readDetailed(tx, id);
+    const correction = detail.correctionsTauxAffichage.find(item => item.id === correctionId);
+    if (!correction) throw new NotFoundException('Correction de taux introuvable.');
+    return { ...detail, correctionTauxAffichage: correction };
+  }
+
+  /**
    * FINANCE F04.7.2e.1 — BILLING_INVOICE_INCLUDE tree of an invoice that exists in this transaction, read in ONE
    * statement on its client (it sees the transaction's own writes); `findUniqueOrThrow({ include })` loaded the
    * sibling relations concurrently on that connection. Same shape (proven identical in F04.7.2c).
@@ -194,6 +299,31 @@ export class FacturesService {
     if (!tree) throw new NotFoundException('Facture introuvable.');
     return tree;
   }
+}
+
+/**
+ * DEV-04.4 — append-only history of the display-rate corrections of ONE invoice, in ONE statement
+ * (author reduced to id and name). Rates as exact text with 6 decimal places.
+ */
+async function readDisplayRateCorrections(tx: Prisma.TransactionClient, factureId: string) {
+  const rows = await tx.$queryRaw<{ id: string; ancienneDevise: string | null; ancienTaux: Prisma.Decimal | null; nouvelleDevise: string | null;
+    nouveauTaux: Prisma.Decimal | null; motif: string; createdAt: Date; auteurId: string; auteurName: string }[]>`
+    SELECT c."id", c."ancienneDevise"::text AS "ancienneDevise", c."ancienTaux", c."nouvelleDevise"::text AS "nouvelleDevise", c."nouveauTaux",
+      c."motif", c."createdAt", u."id" AS "auteurId", u."name" AS "auteurName"
+    FROM "FactureCorrectionTauxAffichage" c JOIN "User" u ON u."id" = c."auteurId"
+    WHERE c."factureId" = ${factureId}
+    ORDER BY c."createdAt", c."id"`;
+  const rate = (value: Prisma.Decimal | null) => value === null ? null : new Prisma.Decimal(value).toFixed(6);
+  return rows.map(row => ({ id: row.id, ancienneDevise: row.ancienneDevise, ancienTaux: rate(row.ancienTaux), nouvelleDevise: row.nouvelleDevise,
+    nouveauTaux: rate(row.nouveauTaux), motif: row.motif, createdAt: row.createdAt, auteur: { id: row.auteurId, name: row.auteurName } }));
+}
+
+/** DEV-04.4 — display setting recorded by the FACTURE_CREEE audit entry (absent before DEV-04.4 → XOF only). */
+function creationDisplay(metadata: Prisma.JsonValue | undefined): Parameters<typeof sameDisplay>[0] {
+  const value = metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? metadata : {};
+  const devise = value.deviseAffichage, taux = value.tauxAffichage;
+  return { deviseAffichage: devise === 'EUR' || devise === 'USD' ? devise : null,
+    tauxAffichage: typeof taux === 'string' ? new Prisma.Decimal(taux) : null };
 }
 
 /** Requested lines (as validated by the DTO) against stored HONORAIRES lines, order-independent. */

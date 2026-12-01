@@ -3,6 +3,7 @@ import { FactureStatut, Prisma } from '../../../generated/prisma/client';
 import { DOSSIER_REFERENCE_SELECT } from '../dossier-projections';
 import { activeImputations, exactMoney, MoneyValue, readProvisionBalance, remainingMoney, sumMoney } from './financial-read';
 import { ACTIVE_IMPUTATION_WHERE } from './imputation-history';
+import { serializeDisplay } from '../../modules/factures/facture-display-currency';
 
 export const BILLING_CASH_INCLUDE = {
   caisse: { select: { id: true, nom: true, type: true, devise: true } },
@@ -285,5 +286,7 @@ export function serializeBillingInvoice(row: BillingInvoiceRecord) {
     imputationsProvision: row.imputationsProvision.map(item => ({ ...item, montant: item.montant.toNumber(), montantExact: item.montant.toFixed(2), provision: serializeBillingProvision(item.provision) })),
     totalPaiements: numeric(montants.totalPaiements), totalImputationsProvision: numeric(montants.totalImputationsProvision), totalProvisionsLegacy: numeric(montants.totalProvisionsLegacy),
     totalProvisions: numeric(montants.totalProvisions), totalRegle: numeric(montants.totalRegle), solde: numeric(montants.solde), tropPercu: numeric(montants.tropPercu),
-    montants, avertissements: montants.avertissements, reglementAutorise: montants.reglementAutorise };
+    montants, avertissements: montants.avertissements, reglementAutorise: montants.reglementAutorise,
+    // DEV-04.4 — indicative display currency only (exact text, 6 places); never part of any amount above.
+    tauxAffichage: row.tauxAffichage === null ? null : row.tauxAffichage.toFixed(6), affichage: serializeDisplay(row) };
 }

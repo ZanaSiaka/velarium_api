@@ -36,7 +36,9 @@ export type IdempotencyScope =
   | 'imputation-creation'
   | 'imputation-withdrawal'
   // FINANCE F04.7.1c.1 — Caisse.id of a financial account created with a key
-  | 'account';
+  | 'account'
+  // DEV-04.4 — FactureCorrectionTauxAffichage.id (display-rate correction, addition or withdrawal)
+  | 'display-rate-correction';
 
 export const IDEMPOTENCY_KEY_REQUIRED_MESSAGE =
   'Identifiant de demande (en-tête Idempotency-Key, UUID v4) requis pour cette opération financière.';

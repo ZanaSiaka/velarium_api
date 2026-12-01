@@ -563,6 +563,8 @@ test('Oracle ancien arbre : findAll / findOne identiques (texte JSON, ordre des 
       text({
         ...serializeBillingInvoice(row),
         imputationsProvisionRetirees: history,
+        // DEV-04.4 — display-rate correction history (none in this suite), read independently.
+        correctionsTauxAffichage: await prisma.factureCorrectionTauxAffichage.findMany({ where: { factureId: row.id } }),
       }),
       row.numero,
     );
@@ -715,7 +717,10 @@ test('Requêtes : 1 instruction ciblée par circuit (+ historique des retraits v
         1,
         `${label} ${name} : une instruction ciblée`,
       );
-      const others = m.texts.filter((t) => !targeted.includes(t));
+      // DEV-04.4 — the invoice detail adds exactly ONE statement: its display-rate correction history.
+      const displayRates = m.texts.filter((t) => /"FactureCorrectionTauxAffichage"/.test(t));
+      assert.equal(displayRates.length, name === 'one' ? 1 : 0, `${label} ${name} : historique des taux d’affichage`);
+      const others = m.texts.filter((t) => !targeted.includes(t) && !displayRates.includes(t));
       if (!withHistory.has(name))
         assert.deepEqual(others, [], `${label} ${name}`);
       else {

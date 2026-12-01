@@ -5,7 +5,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
 import { CurrentUser, CurrentUserPayload } from '../../common/decorators/current-user.decorator';
 import { FacturesService } from './factures.service';
-import { CreateFactureDto } from './dto/create-facture.dto';
+import { CorrectionTauxAffichageDto, CreateFactureDto } from './dto/create-facture.dto';
 import { CreatePaiementDto } from './dto/create-paiement.dto';
 
 @UseGuards(FinancialDataGuard)
@@ -18,6 +18,12 @@ export class FacturesController {
   @Get()
   findAll(@Query('dossierId') dossierId?: string) {
     return this.facturesService.findAll(dossierId);
+  }
+
+  // DEV-04.4 — declared BEFORE ':id': last display rate per currency, proposed (never imposed).
+  @Get('taux-affichage/derniers')
+  derniersTauxAffichage() {
+    return this.facturesService.derniersTauxAffichage();
   }
 
   @Get(':id')
@@ -44,5 +50,16 @@ export class FacturesController {
     @Headers('idempotency-key') requestKey?: string,
   ) {
     return this.facturesService.addPaiement(id, dto, user.id, requestKey);
+  }
+
+  // DEV-04.4 — correct / add / withdraw the indicative display currency (COMPTABLE or principal responsible).
+  @Post(':id/taux-affichage')
+  corrigerTauxAffichage(
+    @Param('id') id: string,
+    @Body() dto: CorrectionTauxAffichageDto,
+    @CurrentUser() user: CurrentUserPayload,
+    @Headers('idempotency-key') requestKey?: string,
+  ) {
+    return this.facturesService.corrigerTauxAffichage(id, dto, user.id, requestKey);
   }
 }

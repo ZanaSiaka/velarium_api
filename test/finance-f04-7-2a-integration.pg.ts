@@ -89,6 +89,36 @@ const account = async (nom: string, soldeInitial = '0.00', devise = 'XOF') =>
       },
     })
   ).id;
+/**
+ * TECH-07 (DEV-04.4a) — a non-XOF account can no longer be CREATED since DEV-04.3 (caisse_devise_xof_check), but the
+ * cancellation analysis must still block on such legacy data (DEVISE_HISTORIQUE / DEVISES_DIFFERENTES). The row is
+ * recreated as legacy data: in ONE transaction the constraint is dropped, the row inserted, and the constraint
+ * restored with its EXACT definition read from pg_constraint, NOT VALID — still enforced on every new write (checked
+ * after the scenarios), tolerating only this pre-existing row. Disposable test database only.
+ */
+const XOF_CHECK = 'caisse_devise_xof_check';
+let xofCheckDefinition = '';
+const legacyAccount = async (devise: 'FCFA' | 'EUR') => {
+  const [constraint] = await prisma.$queryRaw<{ def: string; validated: boolean }[]>`
+    SELECT pg_get_constraintdef(oid) AS def, convalidated AS validated FROM pg_constraint
+    WHERE conname = ${XOF_CHECK} AND conrelid = '"Caisse"'::regclass`;
+  assert.ok(constraint, 'contrainte XOF présente');
+  assert.match(constraint.def, /^CHECK \(.*devise.*'XOF'.*\)( NOT VALID)?$/);
+  // Definition of DEV-04.3 as deployed (first call), kept to prove it is restored unchanged.
+  xofCheckDefinition ||= constraint.def;
+  assert.equal(constraint.def.replace(/ NOT VALID$/, ''), xofCheckDefinition);
+  constraint.def = xofCheckDefinition;
+  return prisma.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe(`ALTER TABLE "Caisse" DROP CONSTRAINT "${XOF_CHECK}"`);
+    const id = (
+      await tx.caisse.create({
+        data: { nom: devise, type: 'BANCAIRE', devise, soldeInitial: '1000.00', moyensOperation: ['VIREMENT', 'CHEQUE'] },
+      })
+    ).id;
+    await tx.$executeRawUnsafe(`ALTER TABLE "Caisse" ADD CONSTRAINT "${XOF_CHECK}" ${constraint.def} NOT VALID`);
+    return id;
+  });
+};
 const newDossier = async () =>
   (
     await prisma.dossier.create({
@@ -447,7 +477,7 @@ test('Oracle (mêmes données) : ancienne lecture arborescente = lecture ciblée
         [
           `devise ${devise}`,
           async () => {
-            const acc = await account(devise, '1000.00', devise);
+            const acc = await legacyAccount(devise);
             const f = await newInvoice(await newDossier());
             const dossierId = (
               await prisma.facture.findUniqueOrThrow({ where: { id: f } })
@@ -590,6 +620,16 @@ test('Oracle (mêmes données) : ancienne lecture arborescente = lecture ciblée
       ['FRAIS_OUVERTURE_AMBIGUS'],
       [],
     ],
+  );
+  // TECH-07 — the XOF constraint is still in force after the legacy rows: any new non-XOF write is refused.
+  const [after] = await prisma.$queryRaw<{ def: string }[]>`
+    SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = ${XOF_CHECK} AND conrelid = '"Caisse"'::regclass`;
+  assert.equal(after.def, `${xofCheckDefinition} NOT VALID`, 'définition DEV-04.3 rétablie à l’identique');
+  for (const devise of ['FCFA', 'EUR'])
+    await assert.rejects(account(`Nouveau ${devise}`, '0.00', devise), /caisse_devise_xof_check/);
+  await assert.rejects(
+    prisma.caisse.update({ where: { id: bank }, data: { devise: 'FCFA' } }),
+    /caisse_devise_xof_check/,
   );
 });
 
