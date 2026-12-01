@@ -77,7 +77,8 @@ export const TREE_MODELS = {
   RecuEncaissement: spec(
     'RecuEncaissement',
     Prisma.RecuEncaissementScalarFieldEnum,
-    ['montant'],
+    // DEV-04.6 — tauxAffichage: frozen indicative display rate of the receipt.
+    ['montant', 'tauxAffichage'],
     ['dateEmission', 'createdAt', 'updatedAt'],
   ),
   Provision: spec(
@@ -328,12 +329,15 @@ SELECT ${object('Facture', 'f', undefined, {
     provisions: empty('fv."j"'),
     imputationsProvision: empty('fi."j"'),
     fraisOuvertureDossier: optional('FraisOuvertureDossier', 'fo', undefined),
+    // DEV-04.6 — author of the display rate (id and name only), same order as BILLING_INVOICE_INCLUDE.
+    tauxAffichagePar: optional('User', 'fta', USER_PICK),
   })} AS "invoice"${select}
   FROM "Facture" f JOIN "inv" ON "inv"."id" = f."id"
   LEFT JOIN "Client" fc ON fc."id" = f."clientId" LEFT JOIN "Dossier" fd ON fd."id" = f."dossierId"
   LEFT JOIN "lines" fl ON fl."factureId" = f."id" LEFT JOIN "payJson" fp ON fp."factureId" = f."id"
   LEFT JOIN "legacyJson" fv ON fv."factureId" = f."id" LEFT JOIN "impJson" fi ON fi."factureId" = f."id"
-  LEFT JOIN "FraisOuvertureDossier" fo ON fo."factureId" = f."id"${order}`;
+  LEFT JOIN "FraisOuvertureDossier" fo ON fo."factureId" = f."id"
+  LEFT JOIN "User" fta ON fta."id" = f."tauxAffichageParId"${order}`;
 }
 const decodeProvision = (value: unknown) =>
   decode('Provision', value, {
@@ -363,6 +367,7 @@ const decodeInvoice = (value: unknown) =>
       }),
     ),
     fraisOuvertureDossier: (v) => decode('FraisOuvertureDossier', v),
+    tauxAffichagePar: (u) => decode('User', u, {}, USER_PICK),
   }) as unknown as BillingInvoiceRecord;
 
 /** findAll: every invoice, or those of one dossier ($1, NULL = all), newest first (same order as before). */

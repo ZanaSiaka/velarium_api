@@ -3,7 +3,7 @@ import { FactureStatut, Prisma } from '../../../generated/prisma/client';
 import { DOSSIER_REFERENCE_SELECT } from '../dossier-projections';
 import { activeImputations, exactMoney, MoneyValue, readProvisionBalance, remainingMoney, sumMoney } from './financial-read';
 import { ACTIVE_IMPUTATION_WHERE } from './imputation-history';
-import { serializeDisplay } from '../../modules/factures/facture-display-currency';
+import { serializeDisplay, serializeReceiptDisplay } from '../../modules/factures/facture-display-currency';
 
 export const BILLING_CASH_INCLUDE = {
   caisse: { select: { id: true, nom: true, type: true, devise: true } },
@@ -56,6 +56,8 @@ export const BILLING_INVOICE_INCLUDE = {
   // FINANCE F04.5d — active imputations only (same rule as BILLING_PROVISION_INCLUDE).
   imputationsProvision: { where: ACTIVE_IMPUTATION_WHERE, orderBy: { dateImputation: 'asc' }, include: { provision: { include: BILLING_PROVISION_INCLUDE }, createdBy: { select: { id: true, name: true } } } },
   fraisOuvertureDossier: true,
+  // DEV-04.6 — minimal identity of the author of the display rate (same order in billing-tree-read.ts).
+  tauxAffichagePar: { select: { id: true, name: true } },
 } satisfies Prisma.FactureInclude;
 
 export type BillingCash = {
@@ -255,6 +257,17 @@ export const openingFeeSettlementLog = (rule: OpeningFeeSettlement) =>
     : rule.kind === 'A_VERIFIER' ? { resultat: 'A_VERIFIER', id: rule.id, motif: rule.reason }
     : { resultat: 'INCHANGES', motif: rule.reason };
 
+/**
+ * Receipt of a provision: amount as before + DEV-04.6 frozen display rate (exact, 6 places) and the indicative
+ * equivalent of the AMOUNT ENCASHED (never of an invoice TTC). FCFA only → affichage null.
+ */
+function serializeReceiptCash<R extends { montant: MoneyValue }>(recu: R) {
+  const display = recu as unknown as Parameters<typeof serializeReceiptDisplay>[0];
+  const rate = (recu as { tauxAffichage?: Prisma.Decimal | string | null }).tauxAffichage;
+  return { ...recu, montant: Number(recu.montant),
+    ...(rate === undefined ? {} : { tauxAffichage: rate === null ? null : new Prisma.Decimal(rate).toFixed(6), affichage: serializeReceiptDisplay(display) }) };
+}
+
 export function serializeBillingProvision<T extends BillingProvision>(row: T) {
   const balance = readProvisionBalance(row);
   const encaissementConfirme = recognizedCash(row.montant, row.mouvementFinance, row.dossierId, 'PROVISION') !== null;
@@ -267,7 +280,7 @@ export function serializeBillingProvision<T extends BillingProvision>(row: T) {
     imputations: row.imputations.map(item => ({ ...item, montant: Number(item.montant), montantExact: exactMoney(item.montant),
       ...(item.facture ? { facture: { ...item.facture, montantTTC: Number(item.facture.montantTTC) } } : {}) })),
     mouvementFinance: row.mouvementFinance ? { ...row.mouvementFinance, montant: Number(row.mouvementFinance.montant),
-      recuEncaissement: row.mouvementFinance.recuEncaissement ? { ...row.mouvementFinance.recuEncaissement, montant: Number(row.mouvementFinance.recuEncaissement.montant) } : null } : null,
+      recuEncaissement: row.mouvementFinance.recuEncaissement ? serializeReceiptCash(row.mouvementFinance.recuEncaissement) : null } : null,
     montantImpute: balance.montantImpute === null ? null : Number(balance.montantImpute),
     montantDisponible: balance.montantDisponible === null ? null : Number(balance.montantDisponible) };
 }

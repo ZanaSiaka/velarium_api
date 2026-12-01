@@ -5,6 +5,8 @@ import { classifyOpeningFee, summarizeOpeningFees } from './opening-fee-read';
 import { readWithdrawnImputations, serializeImputationHistory } from '../../common/finance/imputation-history';
 import { readDossierLedger } from '../../common/finance/billing-tree-read';
 import { assertSameRequest, idempotentId, normalizedText, requireIdempotencyKey, sameMoney, sameOptionalDate } from '../../common/finance/idempotency';
+import { displaySetting, sameReceiptDisplay } from '../factures/facture-display-currency';
+import { receiptDisplayFromRequest } from '../../common/finance/receipt-display';
 import { DOSSIER_PUBLIC_SELECT, DOSSIER_REFERENCE_SELECT } from '../../common/dossier-projections';
 import {
   BadRequestException,
@@ -236,6 +238,8 @@ export class DossiersService {
     // FINANCE F03 — the opening-fee cash movement id is `opening-fee-<key>`. The dossier keeps its
     // usual id; a replay finds the movement, checks the request and returns its dossier unchanged.
     const openingFeeMovementId = idempotentId('opening-fee', requireIdempotencyKey(rawKey));
+    // DEV-04.6 — optional indicative display currency of the opening-fee RECEIPT (manual rate), checked before any write.
+    const receiptDisplay = displaySetting(dto.deviseAffichageFraisOuverture, dto.tauxAffichageFraisOuverture);
     let replayed = false;
 
     if (dto.fraisOuvertureRegles !== true) {
@@ -317,7 +321,7 @@ export class DossiersService {
           }
 
           replayed = false;
-          const existing = await tx.mouvementFinance.findUnique({ where: { id: openingFeeMovementId }, include: { dossier: true } });
+          const existing = await tx.mouvementFinance.findUnique({ where: { id: openingFeeMovementId }, include: { dossier: true, recuEncaissement: { select: { deviseAffichage: true, tauxAffichage: true } } } });
           if (existing) {
             const dossierRow = existing.dossier;
             assertSameRequest([
@@ -327,6 +331,8 @@ export class DossiersService {
               existing.caisseId === dto.caisseIdFraisOuverture, existing.moyenPaiement === dto.moyenPaiementFraisOuverture,
               existing.reference === normalizedText(dto.referencePaiementFraisOuverture),
               sameOptionalDate(existing.date, dto.datePaiementFraisOuverture),
+              // DEV-04.6 — the receipt display frozen at issue (none before DEV-04.6 = FCFA only).
+              sameReceiptDisplay(existing.recuEncaissement, receiptDisplay),
             ]);
             replayed = true;
             return dossierRow!;
@@ -881,6 +887,9 @@ export class DossiersService {
 
                 createdById:
                   userId,
+
+                // DEV-04.6 — independent receipt: manual rate (or FCFA only), frozen at issue.
+                ...receiptDisplayFromRequest(receiptDisplay),
               },
             });
 
@@ -891,7 +900,8 @@ export class DossiersService {
           await this.activityLog.log({ userId, action: 'FRAIS_OUVERTURE_ENCAISSES', entityType: 'MouvementFinance',
             entityId: mouvement.id, dossierId: createdDossier.id,
             metadata: { montantExact: montant.toFixed(2), devise: caisse!.devise, caisseId: caisse!.id,
-              dateMetier: datePaiement!.toISOString(), moyenPaiement: moyenPaiement!, numeroRecu },
+              dateMetier: datePaiement!.toISOString(), moyenPaiement: moyenPaiement!, numeroRecu,
+              deviseAffichage: receiptDisplay?.devise ?? null, tauxAffichage: receiptDisplay?.taux.toFixed(6) ?? null },
           }, tx);
           return tx.dossier
             .findUniqueOrThrow({

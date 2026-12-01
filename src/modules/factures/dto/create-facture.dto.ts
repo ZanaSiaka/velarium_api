@@ -91,6 +91,6 @@ export class CorrectionTauxAffichageDto {
 }
 
 /** JSON numbers are accepted as their exact decimal text; anything else is left to the validators. */
-function displayRateText(value: unknown) {
+export function displayRateText(value: unknown) {
   return typeof value === 'number' && Number.isFinite(value) ? String(value) : typeof value === 'string' ? value.trim() : value;
 }

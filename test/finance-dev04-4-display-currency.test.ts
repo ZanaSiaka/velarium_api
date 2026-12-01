@@ -61,7 +61,12 @@ test('comparaison idempotente et lecture — taux exact, XOF seul = null', () =>
   assert.equal(serializeDisplay({ montantTTC: D('1180'), deviseAffichage: null, tauxAffichage: null, tauxAffichageAt: null, tauxAffichageParId: null }), null);
   const block = serializeDisplay({ montantTTC: D('1180'), deviseAffichage: 'USD', tauxAffichage: D('600.123456'), tauxAffichageAt: at, tauxAffichageParId: 'u1' })!;
   assert.deepEqual([block.indicatif, block.devise, block.taux, block.montantTTCEquivalent, block.fixeLe, block.fixeParId], [true, 'USD', '600.123456', '1.97', at, 'u1']);
-  assert.match(block.mention, /Seul le montant en XOF \(FCFA\) fait foi/);
+  // DEV-04.6 — exact mandatory mention; minimal author identity when read with the invoice.
+  assert.equal(block.mention, 'Conversion indicative. Seul le montant en FCFA fait foi.');
+  assert.equal(block.fixePar, null);
+  const withAuthor = serializeDisplay({ montantTTC: D('1180'), deviseAffichage: 'EUR', tauxAffichage: D('655.957'), tauxAffichageAt: at, tauxAffichageParId: 'u1',
+    tauxAffichagePar: { id: 'u1', name: 'Me Comptable', email: 'secret@example.test' } as any })!;
+  assert.deepEqual(withAuthor.fixePar, { id: 'u1', name: 'Me Comptable' }, 'id and name only, never more');
 });
 
 const dtoErrors = async (cls: any, body: object) => (await validate(plainToInstance(cls, body) as object, { whitelist: true, forbidNonWhitelisted: true })).map(e => e.property);

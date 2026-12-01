@@ -958,6 +958,9 @@ model Facture {
 
   correctionsTauxAffichage FactureCorrectionTauxAffichage[]
 
+  // DEV-04.6 — relation inverse virtuelle : reçus ayant hérité du taux de cette facture (aucune colonne ajoutée).
+  recusTauxAffichage RecuEncaissement[] @relation("RecuTauxAffichageFacture")
+
   @@index([source])
   @@index([deviseAffichage, tauxAffichageAt])
 }
@@ -1430,10 +1433,26 @@ model RecuEncaissement {
 
   updatedAt DateTime @updatedAt
 
+  // DEV-04.6 — devise d'affichage INDICATIVE, figée à l'émission (trigger : jamais modifiée ensuite).
+  // NULL = FCFA uniquement (tous les reçus émis avant DEV-04.6). L'équivalent est calculé à la lecture
+  // sur le montant encaissé du reçu (jamais sur le TTC d'une facture). Source FACTURE = taux hérité de la
+  // facture associée au moment de l'émission ; MANUEL = taux saisi pour un reçu indépendant.
+  deviseAffichage DeviseAffichage?
+
+  tauxAffichage Decimal? @db.Decimal(18, 6)
+
+  tauxAffichageSource SourceTauxAffichage?
+
+  tauxAffichageFactureId String?
+
+  tauxAffichageFacture Facture? @relation("RecuTauxAffichageFacture", fields: [tauxAffichageFactureId], references: [id], onDelete: Restrict)
+
   @@index([dossierId])
   @@index([type])
   @@index([dateEmission])
   @@index([createdById])
+  @@index([deviseAffichage, createdAt])
+  @@index([tauxAffichageFactureId])
 }
 
 model PieceJointeFinance {
@@ -1513,6 +1532,13 @@ enum DeviseAffichage {
   EUR
 
   USD
+}
+
+// DEV-04.6 — provenance du taux d'affichage d'un reçu.
+enum SourceTauxAffichage {
+  FACTURE
+
+  MANUEL
 }
 
 enum FactureStatut {

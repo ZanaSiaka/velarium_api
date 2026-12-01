@@ -209,6 +209,7 @@ export class FacturesService {
    * PROPOSED to the user, never imposed. Every rate ever fixed is either a correction's new rate, the current
    * rate of an uncorrected invoice, or the creation rate recorded as "ancien" by the FIRST correction of an
    * invoice (dated at the invoice creation) — so a later withdrawal or replacement never hides it.
+   * DEV-04.6 — plus the rate frozen on each receipt at its issue (dated at the receipt creation).
    */
   async derniersTauxAffichage() {
     const rows = await this.prisma.$queryRaw<{ devise: string; taux: Prisma.Decimal; fixeLe: Date }[]>`
@@ -219,6 +220,10 @@ export class FacturesService {
         UNION ALL
         SELECT c."nouvelleDevise"::text, c."nouveauTaux", c."createdAt", c."id"
         FROM "FactureCorrectionTauxAffichage" c WHERE c."nouvelleDevise" IS NOT NULL
+        UNION ALL
+        -- DEV-04.6 — rates frozen on receipts at issue (manual or inherited) are rates used by the cabinet too.
+        SELECT r."deviseAffichage"::text, r."tauxAffichage", r."createdAt", r."id"
+        FROM "RecuEncaissement" r WHERE r."deviseAffichage" IS NOT NULL
         UNION ALL
         SELECT c."ancienneDevise"::text, c."ancienTaux", f."createdAt", f."id"
         FROM "FactureCorrectionTauxAffichage" c JOIN "Facture" f ON f."id" = c."factureId"

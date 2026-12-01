@@ -1,6 +1,9 @@
 import { DOSSIER_REFERENCE_SELECT } from '../../common/dossier-projections';
 import { exactMoney } from '../../common/finance/financial-read';
 import { BILLING_CASH_INCLUDE, isCancelledCash, paymentCancellation } from '../../common/finance/billing';
+import { serializeReceiptDisplay } from '../factures/facture-display-currency';
+import { equivalentLine, formatFcfa, HTML_GROUP, PDF_GROUP, type ReceiptDisplayView } from './receipt-format';
+import { Prisma as PrismaNs } from '../../../generated/prisma/client';
 
 /** FINANCE F04.5 — legal mention of a receipt whose encashment was cancelled (D5). */
 export function receiptCancellationMention(annulation: { date: Date | string } | null): string | null {
@@ -24,18 +27,6 @@ function num(
     value: unknown,
 ): number {
     return Number(value);
-}
-
-function formatMoney(
-    value: number,
-): string {
-    return `${new Intl.NumberFormat(
-        'fr-FR',
-        {
-            minimumFractionDigits: 0,
-            maximumFractionDigits: 2,
-        },
-    ).format(value)} FCFA`;
 }
 
 function formatDate(
@@ -153,6 +144,7 @@ export class RecusService {
         // FINANCE F04.5 — number, amount, date, means and original movement are unchanged; the
         // cancellation (date, reason, author, counter-entry) is exposed next to them.
         const cash = (recu as { mouvementFinance: Parameters<typeof paymentCancellation>[0] }).mouvementFinance;
+        const displayRow = recu as Parameters<typeof serializeReceiptDisplay>[0];
         const annulation = paymentCancellation(cash);
         return {
             ...recu,
@@ -160,6 +152,9 @@ export class RecusService {
             annulation,
             mentionAnnulation: receiptCancellationMention(annulation),
             montantExact: exactMoney(recu.montant),
+            // DEV-04.6 — frozen indicative display rate and equivalent of the AMOUNT ENCASHED (null: FCFA only).
+            tauxAffichage: displayRow.tauxAffichage == null ? null : new PrismaNs.Decimal(displayRow.tauxAffichage).toFixed(6),
+            affichage: serializeReceiptDisplay(displayRow),
 
             montant:
                 num(
@@ -542,14 +537,21 @@ export class RecusService {
                             16,
                         )
                         .text(
-                            formatMoney(
-                                recu.montant,
-                            ),
+                            formatFcfa((recu as { montantExact: string }).montantExact, PDF_GROUP),
                             {
                                 align:
                                     'center',
                             },
                         );
+
+                    // DEV-04.6 — indicative equivalent of the amount encashed + mandatory mention.
+                    const display = (recu as { affichage: ReceiptDisplayView }).affichage;
+                    const equivalent = equivalentLine(display, PDF_GROUP);
+                    if (display && equivalent) {
+                        doc.moveDown(0.4);
+                        doc.font('Helvetica').fontSize(10).text(equivalent, { align: 'center' });
+                        doc.fontSize(9).fillColor('#4b5563').text(display.mention, { align: 'center' }).fillColor('black');
+                    }
 
                     doc.moveDown(
                         1.5,
@@ -752,6 +754,17 @@ export class RecusService {
       border: 2px solid #111827;
     }
 
+    .equivalent {
+      margin: -24px 0 32px;
+      text-align: center;
+      font-size: 14px;
+    }
+
+    .equivalent span {
+      font-size: 12px;
+      color: #4b5563;
+    }
+
     .footer {
       display: flex;
       justify-content: space-between;
@@ -875,8 +888,15 @@ export class RecusService {
     </div>
 
     <div class="amount">
-      ${escapeHtml(formatMoney(recu.montant))}
+      ${escapeHtml(formatFcfa((recu as { montantExact: string }).montantExact, HTML_GROUP))}
     </div>
+    ${(() => {
+                const display = (recu as { affichage: ReceiptDisplayView }).affichage;
+                const equivalent = equivalentLine(display, HTML_GROUP);
+                return display && equivalent
+                    ? `<div class="equivalent">${escapeHtml(equivalent)}<br><span>${escapeHtml(display.mention)}</span></div>`
+                    : '';
+            })()}
 
     <div class="section">
 

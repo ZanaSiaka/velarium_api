@@ -12,6 +12,8 @@ import { FinanceCancellationPermissionService } from '../finance/finance-cancell
 import { ACTIVE_IMPUTATION_WHERE } from '../../common/finance/imputation-history';
 import { readProvisionResult } from '../../common/finance/billing-tree-read';
 import { assertSameRequest, idempotentId, normalizedText, requireIdempotencyKey, sameMoney, sameOptionalDate } from '../../common/finance/idempotency';
+import { displaySetting, sameReceiptDisplay } from '../factures/facture-display-currency';
+import { receiptDisplayFromRequest } from '../../common/finance/receipt-display';
 
 /** Shape returned by POST /provisions (creation and replay). Unchanged from the previous inline include. */
 /** Contract of the provision answer (read by readProvisionResult; exported as the oracle of the PG tests). */
@@ -134,6 +136,8 @@ export class ProvisionsService {
     // one movement, one receipt. Replay happens before any receipt number is allocated.
     const id = idempotentId('provision', requireIdempotencyKey(rawKey));
     const money = billingAmount(dto.montant);
+    // DEV-04.6 — optional indicative display currency of the RECEIPT (manual rate), checked before any write.
+    const display = displaySetting(dto.deviseAffichage, dto.tauxAffichage);
     // ============================================================
     // VALIDATION MONTANT
     // ============================================================
@@ -178,13 +182,15 @@ export class ProvisionsService {
     const provision =
       await treasuryTransaction(this.prisma,
           async (tx) => {
-            const existing = await tx.provision.findUnique({ where: { id }, include: { mouvementFinance: true } });
+            const existing = await tx.provision.findUnique({ where: { id }, include: { mouvementFinance: { include: { recuEncaissement: { select: { deviseAffichage: true, tauxAffichage: true } } } } } });
             if (existing) {
               assertSameRequest([
                 existing.mouvementFinance?.userId === userId, existing.dossierId === dto.dossierId, sameMoney(existing.montant, dto.montant),
                 existing.mouvementFinance?.caisseId === dto.caisseId, existing.moyenPaiement === dto.moyenPaiement,
                 existing.note === normalizedText(dto.note), existing.mouvementFinance?.reference === normalizedText(dto.reference),
                 sameOptionalDate(existing.datePaiement, dto.datePaiement),
+                // DEV-04.6 — the receipt display frozen at issue (none before DEV-04.6 = FCFA only).
+                sameReceiptDisplay(existing.mouvementFinance?.recuEncaissement, display),
               ]);
               return readProvisionAnswer(tx, id);
             }
@@ -460,6 +466,9 @@ export class ProvisionsService {
 
                   createdById:
                     userId,
+
+                  // DEV-04.6 — independent receipt: manual rate (or FCFA only), frozen at issue.
+                  ...receiptDisplayFromRequest(display),
                 },
               });
 
@@ -470,7 +479,8 @@ export class ProvisionsService {
             await tx.activityLog.create({ data: {
               userId, action: 'PROVISION_ENCAISSEE', entityType: 'Provision', entityId: createdProvision.id, dossierId: dossier.id,
               metadata: { mouvementFinanceId: mouvement.id, montantExact: money.toFixed(2), devise: caisse.devise,
-                caisseId: caisse.id, moyenPaiement: dto.moyenPaiement, dateMetier: datePaiement.toISOString(), numeroRecu },
+                caisseId: caisse.id, moyenPaiement: dto.moyenPaiement, dateMetier: datePaiement.toISOString(), numeroRecu,
+                deviseAffichage: display?.devise ?? null, tauxAffichage: display?.taux.toFixed(6) ?? null },
             } });
             return readProvisionAnswer(tx, createdProvision.id);
           },
