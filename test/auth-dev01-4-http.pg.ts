@@ -21,7 +21,7 @@ import { Controller, Get, INestApplication, ValidationPipe } from '@nestjs/commo
 import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { PrismaPg } from '@prisma/adapter-pg';
-import { PrismaClient, Role } from '../generated/prisma/client';
+import { Prisma, PrismaClient, Role } from '../generated/prisma/client';
 import { PrismaModule } from '../src/prisma/prisma.module';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { AuthModule } from '../src/modules/auth/auth.module';
@@ -434,8 +434,10 @@ test('Permissions et TOTP : rôles inchangés, routes TOTP inexistantes (D-2), a
       assert.equal(r.status, 404, `${path} ${token ? 'authenticated' : 'anonymous'}`);
     }
   }
-  const stored = await db.user.findUniqueOrThrow({ where: { id: collab.id }, select: { twoFactorEnabled: true, twoFactorSecret: true } });
-  assert.deepEqual(stored, { twoFactorEnabled: false, twoFactorSecret: null }, 'no TOTP state written');
+  // DEV-01.6d.3: the historical TOTP columns no longer exist (neither in the client nor in PostgreSQL).
+  assert.ok(!Object.keys(Prisma.UserScalarFieldEnum).some(f => /twoFactor/i.test(f)), 'no TOTP field in the Prisma client');
+  const totpColumns = await db.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM information_schema.columns WHERE table_name = 'User' AND column_name LIKE 'twoFactor%'`;
+  assert.equal(Number(totpColumns[0].n), 0, 'no TOTP column in PostgreSQL');
   const me = await call(required, '/auth/me', { method: 'GET', token: tc, attest: false });
   assert.equal(me.status, 200);
   assert.ok(!('twoFactorEnabled' in me.body));

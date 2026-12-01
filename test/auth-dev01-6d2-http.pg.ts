@@ -111,7 +111,7 @@ const ADMIN_KEYS = Object.keys(USER_ADMIN_SELECT).sort();
 const keysOf = (o: object) => Object.keys(o).sort();
 
 let full: App;
-const markers = { secret: '', hash: '' };
+const markers = { hash: '' };
 before(async () => {
   hashed = await bcrypt.hash(PASSWORD, 4);
   process.env.AUTH_2FA_REQUIRED = 'true';
@@ -202,9 +202,8 @@ test('Contrat : aucune réponse utilisateur ne contient mot de passe, hash, secr
   if (!full) full = await startFull();
   const principal = await newUser(Role.AVOCAT);
   await db.invitationAuthority.upsert({ where: { id: 'cabinet' }, create: { principalUserId: principal.id, designationReference: 'TEST-DEV-01-6D2' }, update: { principalUserId: principal.id } });
-  // Target with a historical TOTP state (LOCAL database only): the marker must never leave the API.
-  markers.secret = 'TOTPMARKER' + randomBytes(12).toString('hex').toUpperCase();
-  const target = await newUser(Role.SECRETARIAT, { twoFactorEnabled: true, twoFactorSecret: markers.secret });
+  // DEV-01.6d.3: the historical TOTP columns no longer exist; the password hash stays the sensitive marker.
+  const target = await newUser(Role.SECRETARIAT);
   markers.hash = (await db.user.findUniqueOrThrow({ where: { id: target.id }, select: { passwordHash: true } })).passwordHash;
   const contrat = await db.contratUtilisateur.create({ data: { userId: target.id, type: 'CDI', dateDebut: new Date('2026-01-05'), poste: 'Assistante' } });
   await db.pieceUtilisateur.create({ data: { userId: target.id, contratId: contrat.id, type: 'CNI', nom: 'piece.pdf', url: 'users/x/piece.pdf' } });
@@ -231,7 +230,7 @@ test('Contrat : aucune réponse utilisateur ne contient mot de passe, hash, secr
     const scanned = label === 'POST /auth/login/verify' ? { user: r.body.user, expiresAt: r.body.expiresAt } : r.body;
     assert.deepEqual(forbiddenFields(scanned), [], `${label}: forbidden field`);
     if (label === 'POST /auth/login/verify') assert.deepEqual(keysOf(r.body), ['accessToken', 'expiresAt', 'user']);
-    for (const value of [markers.secret, markers.hash, PASSWORD, E2E_ENV.JWT_SECRET, E2E_ENV.ATTESTATION_SECRET, E2E_ENV.AUTH_OTP_KEY]) {
+    for (const value of [markers.hash, PASSWORD, E2E_ENV.JWT_SECRET, E2E_ENV.ATTESTATION_SECRET, E2E_ENV.AUTH_OTP_KEY]) {
       assert.ok(!r.text.includes(value), `${label}: sensitive value in the response`);
     }
   }
@@ -255,9 +254,6 @@ test('Contrat : aucune réponse utilisateur ne contient mot de passe, hash, secr
   const tc = (await sessionFor(full, collab)).token;
   assert.equal((await call(full, '/users/admin', { method: 'GET', token: tc })).status, 403);
   assert.equal((await call(full, `/users/${target.id}`, { method: 'GET', token: tc })).status, 403);
-  // The historical TOTP data is still in the LOCAL database (not cleaned by this lot), only never exposed.
-  const stored = await db.user.findUniqueOrThrow({ where: { id: target.id }, select: { twoFactorEnabled: true, twoFactorSecret: true } });
-  assert.equal(stored.twoFactorSecret, markers.secret);
 });
 
 // ------------------------------------------------------------------------------------------ no other way to a session

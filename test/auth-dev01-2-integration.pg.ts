@@ -519,9 +519,9 @@ test('Intégrité SQL : journal append-only, horodatage serveur imposé, référ
   assert.deepEqual(columns, ['id', 'type', 'occurredAt', 'userId', 'challengeId', 'sessionId', 'reason'], 'no column able to carry a secret');
 });
 
-test('Compatibilité : la table "User" est inchangée et les comptes existants restent modifiables', async () => {
+test('Compatibilité : la table "User" ne gagne aucune colonne (DEV-01.6d.3 : colonnes TOTP retirées) et les comptes restent modifiables', async () => {
   const { rows } = await sql.query(`SELECT column_name FROM information_schema.columns WHERE table_name = 'User' ORDER BY column_name`);
-  assert.deepEqual(rows.map(r => r.column_name), ['active', 'createdAt', 'email', 'id', 'image', 'name', 'passwordHash', 'role', 'twoFactorEnabled', 'twoFactorSecret', 'updatedAt']);
+  assert.deepEqual(rows.map(r => r.column_name), ['active', 'createdAt', 'email', 'id', 'image', 'name', 'passwordHash', 'role', 'updatedAt']);
   const user = await newUser();
   await prisma.user.update({ where: { id: user.id }, data: { name: 'Renamed' } });
   assert.equal(await prisma.loginChallenge.count({ where: { userId: user.id } }), 0);

@@ -1,0 +1,2 @@
+# Prisma migrations: checksums are computed on the exact file bytes. Always LF, on every platform.
+*.sql text eol=lf
