@@ -182,7 +182,7 @@ Exécution séquentielle, un cluster jetable par suite, chacun supprimé ensuite
 
 ## 7. Risques et points d'attention
 
-1. **Migration non appliquée sur Neon.** Son application sur `production` exige une autorisation explicite, une sauvegarde préalable et le protocole habituel (arrêt, déploiement, empreintes). Elle est additive : ajout d'un type et de colonnes nullables, sans réécriture de table.
+1. **Migration sur Neon.** ~~Non appliquée~~ → **appliquée avec succès le 2026-12-01** sur `production`, après sauvegarde et selon le protocole habituel (§10). Elle est additive : ajout d'un type et de colonnes nullables, sans réécriture de table.
 2. **Concurrence.** Sous forte contention sur une même facture, une partie des requêtes reçoit `CONFLIT_CONCURRENCE` sans écriture. C'est le contrat existant de `treasuryTransaction`, que le frontend devra respecter en rejouant avec la même clé.
 3. **Rejeu de création.** La comparaison avec la devise d'origine s'appuie sur le journal `FACTURE_CREEE`, déjà utilisé pour l'auteur. Un journal altéré à la main ferait refuser un rejeu en 409, ce qui est sûr : jamais de doublon.
 4. **Dernier taux.** Le calcul est global au cabinet, comme décidé. Il ne filtre ni par client ni par dossier.
@@ -203,11 +203,11 @@ Exécution séquentielle, un cluster jetable par suite, chacun supprimé ensuite
 - Les deux échecs alors constatés (TECH-04, TECH-07) étaient préexistants et reproduits sans DEV-04.4. TECH-07 est corrigé en DEV-04.4a.
 
 Réserves avant production :
-1. Autorisation explicite pour appliquer la migration `20261201020000` sur Neon, avec sauvegarde préalable.
-2. Commit, avec la liste exacte des fichiers, sur autorisation.
+1. ~~Autorisation explicite pour appliquer la migration `20261201020000` sur Neon, avec sauvegarde préalable.~~ Levée : migration appliquée le 2026-12-01 (§10).
+2. ~~Commit, avec la liste exacte des fichiers, sur autorisation.~~ Levée : commit `cf57249` (DEV-04.4b).
 3. Traitement de TECH-04 dans un lot dédié.
 
-Le frontend et les reçus ne sont pas commencés.
+Les reçus ne sont pas commencés. Le frontend est traité dans le lot DEV-04.5.
 
 ## 9. DEV-04.4a — Validation ciblée avant commit
 
@@ -309,3 +309,47 @@ Conditions :
 - l'application de la migration sur Neon reste soumise à une autorisation distincte, avec sauvegarde préalable.
 
 TECH-04 reste ouvert. Le frontend n'est pas commencé.
+
+## 10. DEV-04.4c — Application sur Neon production
+
+Exécution le 2026-12-01, sur autorisation explicite. Une seule écriture sur Neon : la migration elle-même, sans aucune donnée métier ni donnée de test. Aucun `.env` modifié, aucun push.
+
+### 10.1 Protocole
+
+| Étape | Résultat |
+|---|---|
+| Arrêt des services | Front (`next dev`, port 3000) puis backend (port 2026), après vérification que les processus appartenaient au projet ; ports libres. |
+| Cible | Connexion directe (`ep-rough-tree-••••`, sans pooler), timeline `6e41abf9` identique par le pooler, base `neondb`, PostgreSQL 18.7. |
+| Migrations avant | 33 appliquées, aucune en échec ; une seule en attente, `20261201020000_add_invoice_display_currency`. |
+| Empreinte | SHA-256 `593456bbff995e61461568211c358ad25ba9f275994fd826249b10219e26305f`, identique au commit `cf57249` ; arbre de travail propre. |
+| Référence avant migration | Instantané en lecture seule (`REPEATABLE READ READ ONLY`, transaction annulée) : 42 tables, 642 lignes, empreinte par table, catalogue, 13 soldes, agrégats. Identique à celui de DEV-04.4c.1 : aucune écriture entre les deux. |
+| Sauvegarde | Branche Neon de `production` créée par l'utilisateur dans la console juste avant la migration (nom proposé : `backup-before-dev-04-4-display-currency`), services arrêtés. |
+| Application | `prisma migrate deploy` par la connexion directe : « All migrations have been successfully applied ». `prisma migrate status` : « Database schema is up to date », 34 migrations. |
+| Client et build | `prisma generate` (Prisma 7.8.0) puis `nest build`, sans erreur ; les deux nouvelles routes figurent dans `dist`. |
+| Redémarrage | Backend sur 2026, démarré sans erreur, avec les routes `GET /api/factures/taux-affichage/derniers` et `POST /api/factures/:id/taux-affichage`. Front `next dev` sur 3000. |
+
+### 10.2 Contrôle post-migration (lecture seule) : 26/26 conformes
+
+| Groupe | Contrôles |
+|---|---|
+| Cible | Même timeline et même hôte direct que la référence ; transaction en lecture seule. |
+| Migrations | 34 appliquées ; `20261201020000` terminée et non annulée ; checksum enregistré = SHA-256 validé ; aucune en échec ni en attente ; les 33 lignes historiques sont inchangées, checksums compris. |
+| Données | Les 42 tables historiques ont les mêmes lignes et les mêmes empreintes (`Facture` hors ses 4 colonnes d'affichage) ; seule nouvelle table : `FactureCorrectionTauxAffichage`, **vide** ; aucune table supprimée. |
+| Finance | 13 comptes, tous XOF (12 actifs) ; contrainte `caisse_devise_xof_check` présente et validée ; 13 soldes individuels identiques ; solde global **4 378 271,00** ; agrégats identiques (22 factures, 17 535 256,98 TTC ; 12 paiements, 5 074 909,00 ; 17 provisions, 2 616 001,00 ; 3 imputations ; 37 mouvements ; 5 annulations ; 15 frais d'ouverture) ; mouvements par type et factures par statut identiques. |
+| Structure | 4 colonnes ajoutées à `Facture` et la table d'historique, aucune colonne retirée ; enum `DeviseAffichage` = EUR, USD ; contraintes uniquement ajoutées, toutes validées, clés étrangères en RESTRICT ; 5 index ajoutés ; triggers `FactureCorrectionTauxAffichage_append_only` (ROW, BEFORE UPDATE/DELETE) et `FactureCorrectionTauxAffichage_no_truncate` (STATEMENT, BEFORE TRUNCATE) actifs ; fonction `facture_correction_taux_append_only` ajoutée ; fonctions, triggers et enums existants inchangés. |
+| Factures | Les **22 factures existantes** sont toutes sans devise d'affichage (« FCFA uniquement »). |
+
+Les scripts de référence et de contrôle avaient d'abord été validés sur une base locale jetable réellement migrée (26/26), puis lancés à blanc sur Neon avant la migration : données identiques, et seuls les 13 contrôles qui dépendent de la migration en échec, comme attendu.
+
+### 10.3 Disponibilité après redémarrage
+
+- `GET /api/factures/taux-affichage/derniers` et `GET /api/factures` : **401** sans session (routes présentes, authentification active) ; une route inexistante répond 404.
+- Front : `/` et `/login` redirigent vers `/auth/login`, qui répond 200.
+
+### 10.4 Anomalie préexistante (non bloquante, non corrigée)
+
+Pour 5 anciennes migrations (`20260713021625_init`, `20260713102259_add_user_active`, `20260928105808_add_google_calendar_sync`, `20261027000000_add_client_numero_contribuable`, `20261027010000_add_client_import_ledger`), le checksum enregistré par Neon diffère du fichier de la copie de travail **uniquement par les fins de ligne** : 2 ont été appliquées depuis des fichiers en LF, 3 depuis des fichiers en CRLF. Le contenu SQL est identique. Prisma ne signale aucune alerte, et les déploiements DEV-01, DEV-04.3 et DEV-04.4 sont passés dans ces conditions. Toute correction exigerait une écriture dans `_prisma_migrations` : à traiter, si besoin, dans un lot dédié.
+
+### 10.5 Décision
+
+**GO** : le backend des devises d'affichage est en production. Le frontend est traité dans le lot DEV-04.5.
