@@ -363,7 +363,8 @@ export class FinanceService {
             }
             if (dto.nom !== undefined && !dto.nom.trim()) throw new BadRequestException('Le nom du compte ne peut pas être vide.');
             const initial = dto.soldeInitial === undefined ? current.soldeInitial : treasuryAmount(dto.soldeInitial, true);
-            // Sending an unchanged historical currency is allowed; reinterpreting history is not.
+            // Sending the unchanged currency is allowed; any other value must be XOF (DEV-04.3, treasuryCurrency) and an
+            // account with history keeps its currency. After the DEV-04.3 migration every account is XOF (SQL constraint).
             const currency = dto.devise === undefined || dto.devise === current.devise ? current.devise : treasuryCurrency(dto.devise);
             if (current.hasHistory && (!initial.equals(current.soldeInitial) || currency !== current.devise || (dto.type !== undefined && dto.type !== current.type))) {
                 throw new BadRequestException('Le solde initial, le type et la devise sont immuables lorsque le compte possède un historique financier.');

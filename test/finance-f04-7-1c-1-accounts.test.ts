@@ -246,7 +246,7 @@ test('4. Rejeu même clé, mêmes paramètres : résultat historique + état act
 for (const [label, change] of [
   ['5. montant différent', { soldeInitial: 500000.01 }],
   ['6. type différent', { type: 'EPARGNE' }],
-  ['7. devise différente', { devise: 'EUR' }],
+  // 7. (DEV-04.3) a different currency is no longer an idempotency conflict: it is refused before (XOF only), below.
   ['8. moyens différents', { moyensOperation: ['VIREMENT'] }],
   ['nom différent', { nom: 'Ecobank 2' }],
   ['institution différente', { institution: 'Autre' }],
@@ -271,6 +271,19 @@ for (const [label, change] of [
     );
   });
 }
+
+test('7. (DEV-04.3) devise autre que XOF → 400, aucune écriture, même avec une clé déjà utilisée ; XOF en minuscules accepté', async () => {
+  const { finance, db } = service();
+  for (const devise of ['EUR', 'USD', 'FCFA', 'XAF', '']) {
+    await assert.rejects(finance.createCaisse({ ...ACCOUNT, devise }, 'u1', 'COMPTABLE' as any, randomUUID()), (e: any) => e.getStatus?.() === 400, devise);
+  }
+  assert.deepEqual([db.tables.caisse.size, db.tables.activityLog.size], [0, 0]);
+  await finance.createCaisse(ACCOUNT, 'u1', 'COMPTABLE' as any, KEY);
+  await assert.rejects(finance.createCaisse({ ...ACCOUNT, devise: 'EUR' }, 'u1', 'COMPTABLE' as any, KEY), (e: any) => e.getStatus?.() === 400);
+  assert.deepEqual([db.tables.caisse.size, db.tables.activityLog.size], [1, 1]);
+  const lower: any = await finance.createCaisse({ ...ACCOUNT, nom: 'Autre', devise: ' xof ' }, 'u1', 'COMPTABLE' as any, randomUUID());
+  assert.equal(lower.devise, 'XOF');
+});
 
 test('9. Comparaison exacte des montants (décimal, deux places, jamais flottante)', async () => {
   const { finance } = service();

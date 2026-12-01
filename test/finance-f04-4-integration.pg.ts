@@ -242,11 +242,9 @@ test('PG — solde insuffisant → 422 sans écriture ; compte désactivé → a
   assert.equal((await prisma.caisse.findUniqueOrThrow({ where: { id: sleeping } })).active, false);
   assert.equal(await balance(sleeping), '0.00');
 
-  const fcfa = await account('FCFA F04.4', '0.00', 'FCFA');
-  const fac3 = await newInvoice(await newDossier());
-  const legacyMove = await prisma.mouvementFinance.create({ data: { type: 'ENTREE', montant: '200.00', categorie: 'PAIEMENT_FACTURE', source: 'PAIEMENT_FACTURE', caisseId: fcfa, userId: u.comptable, dossierId: (await prisma.facture.findUniqueOrThrow({ where: { id: fac3 } })).dossierId } });
-  const legacyPay = await prisma.paiement.create({ data: { factureId: fac3, montant: '200.00', mouvementFinanceId: legacyMove.id } });
-  await assert.rejects(cancel(legacyPay.id), (e: any) => e.getResponse().code === 'DEVISE_HISTORIQUE');
+  // DEV-04.3 — a payment on an FCFA account can no longer be stored: the database refuses the account itself
+  // (caisse_devise_xof_check). The guard DEVISE_HISTORIQUE stays covered by finance-f04-4-payments.test.ts.
+  await assert.rejects(account('FCFA F04.4', '0.00', 'FCFA'), (e: any) => /caisse_devise_xof_check/.test(`${e?.message ?? ''} ${JSON.stringify(e?.meta ?? {})}`));
 });
 
 test(`PG — double annulation, idempotence, ${PARALLEL} requêtes concurrentes (même clé → 1 ; clés différentes → 1 + 409)`, async () => {

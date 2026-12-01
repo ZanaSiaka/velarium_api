@@ -116,14 +116,15 @@ test('PG — solde insuffisant sur le compte de destination → 422, aucune écr
   assert.deepEqual([await balance(A), await balance(B)], ['50000.00', '20000.00']);
 });
 
-test('PG — devise historique FCFA et devises différentes → 422 (T3/T6)', async () => {
-  const F1 = await account('Hist 1', '5000.00', 'FCFA'), F2 = await account('Hist 2', '0.00', 'FCFA');
-  const legacy = await prisma.mouvementFinance.create({ data: { type: 'TRANSFERT', montant: '5000.00', categorie: 'AUTRE', source: 'TRANSFERT', caisseId: F1, caisseDestinationId: F2, userId: u.comptable, date: new Date('2026-09-10') } });
-  await assert.rejects(cancel(legacy.id), (e: any) => e.getStatus() === 422 && e.getResponse().code === 'DEVISE_HISTORIQUE');
-  const X = await account('Mixte XOF', '10000.00'), E = await account('Mixte EUR', '10000.00', 'EUR');
-  const mixed = await prisma.mouvementFinance.create({ data: { type: 'TRANSFERT', montant: '100.00', categorie: 'AUTRE', source: 'TRANSFERT', caisseId: X, caisseDestinationId: E, userId: u.comptable } });
-  await assert.rejects(cancel(mixed.id), (e: any) => e.getStatus() === 422 && e.getResponse().code === 'DEVISES_DIFFERENTES');
-  assert.equal(await prisma.annulationFinanciere.count({ where: { cibleId: { in: [legacy.id, mixed.id] } } }), 0);
+// DEV-04.3 — FCFA / EUR accounts (T3/T6) can no longer exist: the database refuses them, so neither a historical
+// FCFA transfer nor a cross-currency transfer can be stored. The application guards DEVISE_HISTORIQUE and
+// DEVISES_DIFFERENTES stay covered by finance-f04-3-transfers.test.ts.
+test('PG — T3/T6 : comptes FCFA ou EUR refusés par la base (caisse_devise_xof_check) ; aucun transfert multidevise possible', async () => {
+  const xofOnly = (e: any) => /caisse_devise_xof_check/.test(`${e?.message ?? ''} ${JSON.stringify(e?.meta ?? {})}`);
+  for (const devise of ['FCFA', 'EUR']) await assert.rejects(account(`Hist ${devise}`, '5000.00', devise), xofOnly, devise);
+  const X = await account('Mixte XOF', '10000.00');
+  await assert.rejects(prisma.caisse.update({ where: { id: X }, data: { devise: 'EUR' } }), xofOnly);
+  assert.equal(await prisma.caisse.count({ where: { devise: { not: 'XOF' } } }), 0);
 });
 
 test('PG — T2 : compte receveur (origine) désactivé → avertissement, annulation autorisée, compte toujours désactivé', async () => {

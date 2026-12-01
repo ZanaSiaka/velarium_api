@@ -101,9 +101,12 @@ export async function lockTreasuryAccounts(tx: Prisma.TransactionClient, ids: re
   await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "Caisse" WHERE "id" IN (${Prisma.join(ordered)}) ORDER BY "id" FOR UPDATE`);
 }
 
+/** DEV-04.3 — XOF (displayed « FCFA ») is the ONLY accounting currency of the firm (SQL: caisse_devise_xof_check). */
+export const ACCOUNTING_CURRENCY = 'XOF';
+
 export function treasuryCurrency(value: string): string {
   const currency = value.trim().toUpperCase();
-  if (!/^[A-Z]{3}$/.test(currency)) throw new BadRequestException('Utilisez un code monétaire de trois lettres, notamment XOF pour le franc CFA BCEAO. Les comptes historiques FCFA nécessitent une validation préalable.');
+  if (currency !== ACCOUNTING_CURRENCY) throw new BadRequestException('Les comptes financiers sont exclusivement en XOF (franc CFA, affiché FCFA). Aucune autre devise n’est acceptée.');
   return currency;
 }
 

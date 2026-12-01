@@ -36,7 +36,9 @@ const provisions = new ProvisionsService(prisma, financePermissions, cancellatio
 const dashboard = new DashboardService(prisma, financePermissions);
 
 const u = { comptable: '', principal: '', avocat: '', delegue: '', juriste: '' };
-const acc = { main: '', poor: '', inactive: '', fcfa: '' };
+const acc = { main: '', poor: '', inactive: '' };
+/** DEV-04.3 — a non-XOF account is refused by the database (caisse_devise_xof_check). */
+const xofOnly = (e: any) => /caisse_devise_xof_check/.test(`${e?.message ?? ''} ${JSON.stringify(e?.meta ?? {})}`);
 let dossierId = '';
 const MOTIF = 'Correction d’une erreur de saisie';
 
@@ -64,7 +66,6 @@ before(async () => {
   acc.main = (await account({ nom: 'Banque F04', soldeInitial: '1000000.00' })).id;
   acc.poor = (await account({ nom: 'Mobile F04' })).id;
   acc.inactive = (await account({ nom: 'Ancien compte' })).id;
-  acc.fcfa = (await prisma.caisse.create({ data: { nom: 'Historique FCFA', type: 'BANCAIRE', devise: 'FCFA', soldeInitial: '0.00', moyensOperation: ['VIREMENT'] } })).id;
 });
 
 after(async () => { await prisma.$disconnect(); });
@@ -198,9 +199,14 @@ test('PG — compte désactivé : contre-passation autorisée, le compte reste d
   await cancel(original.id); // cleanup of the 0.01 exit on the main account
 });
 
-test('PG — compte en devise historique FCFA → 422 DEVISE_HISTORIQUE', async () => {
-  const legacy = await prisma.mouvementFinance.create({ data: { type: 'ENTREE', montant: '5000.00', categorie: 'DEPOT', source: 'AUTRE', sourceLibelle: 'Historique', caisseId: acc.fcfa, userId: u.comptable, date: new Date('2025-01-01') } });
-  await assert.rejects(cancel(legacy.id), (e: any) => e.getStatus() === 422 && e.getResponse().code === 'DEVISE_HISTORIQUE');
+// DEV-04.3 — an account in the historical label FCFA (or any non-XOF currency) can no longer exist: the database
+// refuses it. The application guard DEVISE_HISTORIQUE stays covered by finance-f04-2-cancellation.test.ts.
+test('PG — compte non XOF (FCFA, EUR) refusé par la base (caisse_devise_xof_check), à la création comme à la modification', async () => {
+  for (const devise of ['FCFA', 'EUR']) {
+    await assert.rejects(prisma.caisse.create({ data: { nom: `Historique ${devise}`, type: 'BANCAIRE', devise, soldeInitial: '0.00', moyensOperation: ['VIREMENT'] } }), xofOnly, devise);
+  }
+  await assert.rejects(prisma.caisse.update({ where: { id: acc.main }, data: { devise: 'FCFA' } }), xofOnly);
+  assert.equal((await prisma.caisse.findUniqueOrThrow({ where: { id: acc.main } })).devise, 'XOF');
 });
 
 // ---------------------------------------------------------------- 15–19: permissions with the real AUTH-02 service

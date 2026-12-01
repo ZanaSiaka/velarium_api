@@ -5,6 +5,7 @@ import {
     IsNumber,
     IsOptional,
     IsString,
+    Matches,
     Min,
 } from 'class-validator';
 
@@ -27,8 +28,10 @@ export class UpdateCaisseDto {
     @IsEnum(TypeCaisse)
     type?: TypeCaisse;
 
+    // DEV-04.3 — XOF only (displayed « FCFA »); the currency of an account is never changed to another one.
     @IsOptional()
     @IsString()
+    @Matches(/^\s*xof\s*$/i, { message: 'Les comptes financiers sont exclusivement en XOF (franc CFA, affiché FCFA).' })
     devise?: string;
 
     @IsOptional()
