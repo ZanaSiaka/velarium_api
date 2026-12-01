@@ -1,14 +1,12 @@
-import { CanActivate, ExecutionContext, HttpException, HttpStatus, Inject, Injectable, Optional, SetMetadata } from '@nestjs/common';
+import { CanActivate, ExecutionContext, HttpException, HttpStatus, Injectable, SetMetadata } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { isIP } from 'net';
 import type { Request, Response } from 'express';
 
-// DEV-01.4 — `legacyOnly`: in-memory limit applied only while the mandatory 2FA is NOT active; in
-// REQUIRED mode the route is protected by the persistent AuthRateLimiter (D-03/D-08) instead.
-type Policy = { action: string; windowMs: number; ip: number; identity: number; legacyOnly?: boolean };
-/** Same value as AUTH_2FA_MODE (login-security/auth-2fa-mode.ts); string token avoids an import cycle. */
-export const AUTH_2FA_MODE_FOR_GUARD = 'AUTH_2FA_MODE_FOR_GUARD';
+// In-memory limiter of the other sensitive routes (password reset/change, invitations). The login and OTP
+// routes are protected by the persistent AuthRateLimiter (D-03/D-08) instead (DEV-01.6d.2: `legacyOnly` removed).
+type Policy = { action: string; windowMs: number; ip: number; identity: number };
 const KEY = 'auth-rate-limit-v1';
 export const AuthRateLimit = (policy: Policy) => SetMetadata(KEY, policy);
 
@@ -51,12 +49,11 @@ export class AuthRateLimitGuard implements CanActivate {
   private readonly secret = randomBytes(32);
   private readonly buckets = new Map<string, { count: number; expires: number }>();
   private readonly maxBuckets = 20_000;
-  constructor(private readonly reflector: Reflector, @Optional() @Inject(AUTH_2FA_MODE_FOR_GUARD) private readonly mode?: string) {}
+  constructor(private readonly reflector: Reflector) {}
 
   canActivate(context: ExecutionContext) {
     const policy = this.reflector.get<Policy>(KEY, context.getHandler());
     if (!policy) return true;
-    if (policy.legacyOnly && this.mode === 'REQUIRED') return true;
     const req = context.switchToHttp().getRequest<Request & { user?: { id?: string } }>();
     const response = context.switchToHttp().getResponse<Response>();
     const now = Date.now();

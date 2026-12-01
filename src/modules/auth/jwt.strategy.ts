@@ -1,17 +1,16 @@
-import { Inject, Injectable, UnauthorizedException } from '@nestjs/common';
+import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
-import { PrismaService } from '../../prisma/prisma.service';
 import { validCredentialTag } from './auth-credentials';
-import { AUTH_2FA_MODE, Auth2faMode } from './login-security/auth-2fa-mode';
 import { AuthSessionService } from './login-security/auth-session.service';
+import { requireJwtSecret } from './two-factor/auth-2fa-startup.check';
 
 export type JwtPayload = {
   sub: string;
   email: string;
   role: string;
   credentialTag?: string;
-  // DEV-01.4 — 2FA sessions only, set exclusively by the server (AuthService.issueSessionToken).
+  // DEV-01.4 — set exclusively by the server (AuthService.issueSessionToken).
   sid?: string;
   amr?: unknown;
   typ?: string;
@@ -20,47 +19,25 @@ export type JwtPayload = {
 const unauthorized = (code: string, message: string) => new UnauthorizedException({ statusCode: 401, code, message });
 
 /**
- * LEGACY mode: unchanged AUTH-01 validation (user active + credentialTag), new tables never read.
- * REQUIRED mode (DEV-01.4): a token is accepted only if it carries the server-issued OTP proof
- * (typ "access", amr ⊇ ["otp"], sid) AND its server session is found, belongs to `sub`, is neither
- * revoked nor expired, the account is active and the credentialTag still matches — in ONE indexed
- * read (session + user), which replaces the legacy user read. No cache: a revocation is effective on
- * the next request. Tokens issued before the switch (no sid/amr) are refused: OTP_AUTHENTICATION_REQUIRED.
- * Role guards and business permissions are untouched (they keep reading request.user / the database).
+ * DEV-01.6d.2 — the ONLY validation (mandatory e-mail 2FA by construction, no mode): a token is accepted
+ * only if it carries the server-issued OTP proof (typ "access", amr ⊇ ["otp"], sid) AND its server
+ * session is found, belongs to `sub`, is neither revoked nor expired, the account is active and the
+ * credentialTag still matches — in ONE indexed read (session + user). No cache: a revocation is
+ * effective on the next request. Tokens without this proof (historical password-only JWT) are refused:
+ * OTP_AUTHENTICATION_REQUIRED. Role guards and business permissions keep reading request.user / the DB.
  */
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
-  constructor(
-    private readonly prisma: PrismaService,
-    @Inject(AUTH_2FA_MODE) private readonly mode: Auth2faMode,
-    private readonly sessions: AuthSessionService,
-  ) {
+  constructor(private readonly sessions: AuthSessionService) {
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: process.env.JWT_SECRET as string,
+      secretOrKey: requireJwtSecret(process.env),
     });
   }
 
   async validate(payload: JwtPayload) {
     if (typeof payload.sub !== 'string' || !payload.sub) throw new UnauthorizedException('Session invalide.');
-    if (this.mode === 'REQUIRED') return this.validateTwoFactorSession(payload);
-
-    const user = await this.prisma.user.findUnique({
-      where: { id: payload.sub },
-      select: { id: true, email: true, role: true, active: true, passwordHash: true },
-    });
-
-    if (!user || !user.active || !validCredentialTag(payload.credentialTag, user)) {
-      throw new UnauthorizedException(
-        'Session expirée ou compte inactif.',
-      );
-    }
-
-    return { id: user.id, email: user.email, role: user.role };
-  }
-
-  private async validateTwoFactorSession(payload: JwtPayload) {
     const amr = Array.isArray(payload.amr) ? payload.amr : [];
     if (payload.typ !== 'access' || !amr.includes('otp') || typeof payload.sid !== 'string') {
       throw unauthorized('OTP_AUTHENTICATION_REQUIRED', 'Vérification par e-mail requise. Reconnectez-vous.');

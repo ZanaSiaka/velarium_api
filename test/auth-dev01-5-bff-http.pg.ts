@@ -1,5 +1,5 @@
-// DEV-01.5 — harness of the LIVE front BFF test: starts the REAL NestJS API (REQUIRED mode + a LEGACY
-// instance) on a DISPOSABLE local PostgreSQL with a SIMULATED Brevo transport and a controllable clock,
+// DEV-01.5 — harness of the LIVE front BFF test: starts the REAL NestJS API (DEV-01.6d.2: mandatory e-mail
+// 2FA by construction, no other mode) on a DISPOSABLE local PostgreSQL with a SIMULATED Brevo transport and a controllable clock,
 // plus a local control channel (captured codes, clock, send outcome), then runs
 // ../velarium_front/tests/live/dev-01-5-bff-live.cjs against them. NEVER Neon, no Brevo, no e-mail.
 // Run: PG_BIN=".../PostgreSQL/18/bin" node test/finance-f03-integration.run.cjs test/auth-dev01-5-bff-http.pg.ts
@@ -48,8 +48,8 @@ const transport = {
   },
 };
 
-async function start(mode: 'REQUIRED' | 'LEGACY'): Promise<{ app: INestApplication; base: string }> {
-  if (mode === 'REQUIRED') process.env.AUTH_2FA_REQUIRED = 'true'; else delete process.env.AUTH_2FA_REQUIRED;
+async function start(): Promise<{ app: INestApplication; base: string }> {
+  process.env.AUTH_2FA_REQUIRED = 'true';   // accepted compatibility value (absent is accepted too)
   const moduleRef = await Test.createTestingModule({
     imports: [PrismaModule, AuthModule, UsersModule],
     providers: [{ provide: APP_GUARD, useClass: JwtAuthGuard }, { provide: APP_GUARD, useClass: RolesGuard }],
@@ -85,16 +85,13 @@ test('LIVE BFF front ↔ API réelle (PostgreSQL jetable, Brevo simulé)', async
   closers.push(() => db.$disconnect());
   const password = 'Mot-de-passe-live-1', hash = await bcrypt.hash(password, 4);
   const users = await Promise.all([1, 2].map(n => db.user.create({ data: { name: `Me Live ${n}`, email: `live${n}-${randomUUID().slice(0, 6)}@cabinet.test`, passwordHash: hash }, select: { email: true } })));
-  // Passport keeps ONE global 'jwt' strategy per process: the instance created LAST wins. Start the
-  // LEGACY instance first so that the REQUIRED instance's strategy is the registered one (test-only
-  // artifact of running two apps in one process; production runs one app per process).
-  const legacy = await start('LEGACY'); closers.push(() => legacy.app.close());
-  const required = await start('REQUIRED'); closers.push(() => required.app.close());
+  // DEV-01.6d.2: a single API instance (no historical mode exists any more).
+  const required = await start(); closers.push(() => required.app.close());
   const control = await controlServer(); closers.push(() => new Promise(ok => control.server.close(ok)));
   const exitCode = await new Promise<number>((ok, fail) => {
     const child = spawn(process.execPath, ['--test', 'tests/live/dev-01-5-bff-live.cjs'], {
       cwd: FRONT, stdio: 'inherit',
-      env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, BFF_LIVE_API: required.base, BFF_LIVE_LEGACY_API: legacy.base,
+      env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, BFF_LIVE_API: required.base,
         BFF_LIVE_CONTROL: control.base, BFF_LIVE_ATTEST_SECRET: E2E_ENV.ATTESTATION_SECRET, BFF_LIVE_EMAIL: users[0].email,
         BFF_LIVE_EMAIL2: users[1].email, BFF_LIVE_PASSWORD: password },
     });

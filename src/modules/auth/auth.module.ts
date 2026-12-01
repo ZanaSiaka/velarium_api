@@ -9,7 +9,7 @@ import { JwtStrategy } from './jwt.strategy';
 import { AuthRateLimitGuard } from './auth-rate-limit.guard';
 import { LoginSecurityModule } from './login-security/login-security.module';
 import { TwoFactorLoginService } from './two-factor/two-factor-login.service';
-import { Auth2faRequiredGuard, ClientIpAttestationGuard } from './two-factor/two-factor-guards';
+import { ClientIpAttestationGuard } from './two-factor/two-factor-guards';
 import { Auth2faStartupCheck } from './two-factor/auth-2fa-startup.check';
 
 @Module({
@@ -20,10 +20,10 @@ import { Auth2faStartupCheck } from './two-factor/auth-2fa-startup.check';
       secret: process.env.JWT_SECRET,
       signOptions: { expiresIn: '7d' },
     }),
-    // DEV-01.4 — mandatory e-mail 2FA, behind the transitional AUTH_2FA_REQUIRED switch (LEGACY by default).
+    // DEV-01.6d.2 — mandatory e-mail 2FA by construction (no switch); startup refused if misconfigured.
     LoginSecurityModule,
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy, AuthRateLimitGuard, TwoFactorLoginService, Auth2faRequiredGuard, ClientIpAttestationGuard, Auth2faStartupCheck],
+  providers: [AuthService, JwtStrategy, AuthRateLimitGuard, TwoFactorLoginService, ClientIpAttestationGuard, Auth2faStartupCheck],
 })
 export class AuthModule {}

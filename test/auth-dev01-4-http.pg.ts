@@ -64,9 +64,13 @@ const codeFor = (email: string) => {
 };
 
 type App = { app: INestApplication; base: string };
-async function startApp(mode: 'LEGACY' | 'REQUIRED', options: { prisma?: unknown; env?: Record<string, string> } = {}): Promise<App> {
-  if (mode === 'REQUIRED') process.env.AUTH_2FA_REQUIRED = 'true'; else delete process.env.AUTH_2FA_REQUIRED;
-  for (const [k, v] of Object.entries(options.env ?? {})) process.env[k] = v;
+/**
+ * DEV-01.6d.2 — no mode any more: every instance runs the mandatory e-mail 2FA. `env` temporarily sets
+ * (or, with `undefined`, removes) variables for the startup configuration tests.
+ */
+async function startApp(options: { prisma?: unknown; env?: Record<string, string | undefined> } = {}): Promise<App> {
+  const saved: Record<string, string | undefined> = {};
+  for (const [k, v] of Object.entries(options.env ?? {})) { saved[k] = process.env[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   try {
     let builder = Test.createTestingModule({
       imports: [PrismaModule, AuthModule, UsersModule], controllers: [ProbeController],
@@ -77,11 +81,11 @@ async function startApp(mode: 'LEGACY' | 'REQUIRED', options: { prisma?: unknown
     const app = moduleRef.createNestApplication({ logger: false });
     app.setGlobalPrefix('api');
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
-    await app.listen(0, '127.0.0.1');
+    try { await app.listen(0, '127.0.0.1'); } catch (error) { await app.close().catch(() => undefined); throw error; }
     const { port } = app.getHttpServer().address() as AddressInfo;
     return { app, base: `http://127.0.0.1:${port}` };
   } finally {
-    for (const k of Object.keys(options.env ?? {})) delete process.env[k];
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
   }
 }
 
@@ -129,32 +133,34 @@ before(async () => {
 });
 after(async () => { await required?.app.close(); await db.$disconnect(); });
 
-// ------------------------------------------------------------------------------------------ compatibility
+// ------------------------------------------------------------------------------------------ no historical mode (DEV-01.6d.2)
 
-test('LEGACY : parcours historique inchangé, routes OTP en 404, aucune lecture des nouvelles tables', async () => {
+test('Plus de mode historique : variable absente → OTP obligatoire, aucun JWT après le mot de passe, aucune route de repli', async () => {
   const instrumented = createInstrumentedPool(process.env.DATABASE_URL, 4);
   const prisma = new PrismaClient({ adapter: new PrismaPg(instrumented.pool) });
-  const legacy = await startApp('LEGACY', { prisma });
+  const app = await startApp({ prisma, env: { AUTH_2FA_REQUIRED: undefined } });   // variable ABSENT
   try {
     const user = await newUser();
+    // Without attestation (the former historical client): refused, never a password-only JWT.
+    const unattested = await call(app, '/auth/login', { body: { email: user.email, password: PASSWORD }, attest: false });
+    assert.deepEqual([unattested.status, unattested.body.code], [403, 'CLIENT_IP_ATTESTATION_INVALID']);
+    assert.ok(!('accessToken' in unattested.body));
+    // Attested: the two-step login is the only one, the OTP tables ARE used.
     instrumented.reset();
-    const login = await call(legacy, '/auth/login', { body: { email: user.email, password: PASSWORD }, attest: false });
+    const login = await call(app, '/auth/login', { body: { email: user.email, password: PASSWORD }, ip: newIp() });
     assert.equal(login.status, 200);
-    assert.equal(typeof login.body.accessToken, 'string', 'legacy JWT after password');
-    assert.equal((await call(legacy, '/probe', { method: 'GET', token: login.body.accessToken, attest: false })).status, 200);
+    assert.equal(login.body.status, 'OTP_REQUIRED');
+    assert.ok(!('accessToken' in login.body), 'no JWT after the password alone');
+    assert.ok(instrumented.counter.statements.some(s => /LoginChallenge/.test(s.text)), 'challenge created');
+    // The OTP routes exist unconditionally (no 404 mode).
     for (const path of ['/auth/login/verify', '/auth/login/resend', '/auth/login/abandon', '/auth/login/status']) {
-      assert.equal((await call(legacy, path, { body: { challenge: 'a'.repeat(43), code: '123456' }, attest: false })).status, 404, path);
+      assert.equal((await call(app, path, { body: { challenge: 'a'.repeat(43), code: '123456' }, attest: false })).status, 403, path);
     }
-    assert.equal((await call(legacy, '/auth/logout', { token: login.body.accessToken, attest: false })).status, 204);
-    assert.equal((await call(legacy, '/auth/login', { body: { email: user.email, password: 'faux' }, attest: false })).status, 401);
-    const touched = instrumented.counter.statements.filter(s => /LoginChallenge|AuthSession|AuthSecurityEvent|AuthRateLimitHit/.test(s.text));
-    assert.deepEqual(touched, [], 'legacy mode never reads the new tables');
-    assert.equal(transport.sent.filter(m => m.recipientEmail === user.email).length, 0);
-  } finally { await legacy.app.close(); await prisma.$disconnect(); await instrumented.pool.end(); }
+  } finally { await app.app.close(); await prisma.$disconnect(); await instrumented.pool.end(); }
 });
 
-test('Non-régression : AppModule complet démarre en LEGACY ; invitations et activation joignables, connexion historique', async () => {
-  delete process.env.AUTH_2FA_REQUIRED;
+test('Non-régression : AppModule complet (variable "true") ; invitations et activation joignables, connexion en deux étapes', async () => {
+  process.env.AUTH_2FA_REQUIRED = 'true';
   const { AppModule } = await import('../src/app.module');
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(LOGIN_OTP_EMAIL_TRANSPORT).useValue(transport).compile();
@@ -168,30 +174,38 @@ test('Non-régression : AppModule complet démarre en LEGACY ; invitations et ac
       body: { token: 'a'.repeat(64), email: 'personne@cabinet.test', provisionalPassword: 'x'.repeat(20) } });
     assert.ok([400, 503].includes(activation.status), `activation route reachable (${activation.status})`);
     const user = await newUser();
-    const login = await call(full, '/auth/login', { body: { email: user.email, password: PASSWORD }, attest: false });
+    const login = await call(full, '/auth/login', { body: { email: user.email, password: PASSWORD }, ip: newIp() });
     assert.equal(login.status, 200);
+    assert.equal(login.body.status, 'OTP_REQUIRED');
+    assert.ok(!('accessToken' in login.body));
     assert.equal((await call(full, '/dossiers', { method: 'GET', attest: false })).status, 401, 'protected resources still require a JWT');
-  } finally { await app.close(); }
+  } finally { await app.close(); delete process.env.AUTH_2FA_REQUIRED; }
 });
 
-test('Configuration : valeur invalide ou politique active incomplète → démarrage refusé (aucun repli)', async () => {
-  await assert.rejects(startApp('LEGACY', { env: { AUTH_2FA_REQUIRED: 'yes' } }), /AUTH_2FA_REQUIRED/);
-  for (const missing of ['AUTH_OTP_KEYRING', 'TRUSTED_CLIENT_IP_ATTESTATION_SECRET', 'BREVO_SENDER_EMAIL']) {
-    const saved = process.env[missing];
-    delete process.env[missing];
-    try { await assert.rejects(startApp('REQUIRED'), (e: Error) => e.name === 'Auth2faConfigurationError'); }
-    finally { process.env[missing] = saved; }
+test('Configuration (D-1, D-3) : false, vide, valeur invalide, secret court ou politique incomplète → démarrage refusé', async () => {
+  for (const value of ['false', '', 'yes', 'FALSE', 'legacy']) {
+    await assert.rejects(startApp({ env: { AUTH_2FA_REQUIRED: value } }), (e: Error) => e.name === 'Auth2faConfigurationError' && /AUTH_2FA_REQUIRED/.test(e.message), JSON.stringify(value));
   }
-  await assert.rejects(startApp('REQUIRED', { env: { AUTH_RATE_LIMIT_OTP_VERIFY_IP: 'beaucoup' } }), /AUTH_RATE_LIMIT_OTP_VERIFY_IP/);
+  for (const missing of ['AUTH_OTP_KEYRING', 'TRUSTED_CLIENT_IP_ATTESTATION_SECRET', 'BREVO_SENDER_EMAIL', 'JWT_SECRET']) {
+    await assert.rejects(startApp({ env: { [missing]: undefined } }), (e: Error) => e.name === 'Auth2faConfigurationError', missing);
+  }
+  await assert.rejects(startApp({ env: { JWT_SECRET: 'x'.repeat(31) } }), (e: Error) => e.name === 'Auth2faConfigurationError' && /JWT_SECRET/.test(e.message), 'JWT_SECRET < 32 bytes');
+  await assert.rejects(startApp({ env: { AUTH_OTP_ACTIVE_KEY_VERSION: '2' } }), (e: Error) => /AUTH_OTP_KEYRING/.test(e.message), 'inactive key version');
+  await assert.rejects(startApp({ env: { AUTH_OTP_KEYRING: `1:${E2E_ENV.AUTH_OTP_KEY.slice(0, 32)}` } }), (e: Error) => /AUTH_OTP_KEYRING/.test(e.message), 'malformed keyring');
+  await assert.rejects(startApp({ env: { TRUSTED_CLIENT_IP_ATTESTATION_SECRET: E2E_ENV.JWT_SECRET } }), (e: Error) => /TRUSTED_CLIENT_IP_ATTESTATION_SECRET/.test(e.message), 'attestation = JWT secret');
+  await assert.rejects(startApp({ env: { AUTH_RATE_LIMIT_OTP_VERIFY_IP: 'beaucoup' } }), /AUTH_RATE_LIMIT_OTP_VERIFY_IP/);
+  // Accepted: variable absent (above) and "true".
+  const accepted = await startApp({ env: { AUTH_2FA_REQUIRED: 'true' } });
+  await accepted.app.close();
 });
 
 // ------------------------------------------------------------------------------------------ login
 
 // DEV-01.5 (harness hardening): Passport keeps ONE global 'jwt' strategy per process and the instance
-// created LAST wins. The shared REQUIRED app is therefore started AFTER the LEGACY / configuration tests,
-// so that every following test runs against the REQUIRED JwtStrategy (production: one app per process).
-test('Démarrage de l’instance obligatoire partagée (après les instances historiques)', async () => {
-  required = await startApp('REQUIRED');
+// created LAST wins. Every instance now has the same strategy (DEV-01.6d.2), but the shared app is still
+// started after the configuration tests so that the registered strategy belongs to a running app.
+test('Démarrage de l’instance partagée (2FA obligatoire, variable absente)', async () => {
+  required = await startApp();
   const probeLegacyToken = await call(required, '/probe', { method: 'GET', token: 'a.b.c', attest: false });
   assert.equal(probeLegacyToken.status, 401);
 });
@@ -408,16 +422,23 @@ test('Révocation globale : changement de mot de passe, réinitialisation, désa
   void waiting;
 });
 
-test('Permissions et TOTP : rôles inchangés, routes TOTP fermées en mode 2FA', async () => {
+test('Permissions et TOTP : rôles inchangés, routes TOTP inexistantes (D-2), aucune écriture TOTP', async () => {
   const avocat = await newUser(Role.AVOCAT), collab = await newUser();
   const ta = await sessionFor(avocat), tc = await sessionFor(collab);
   assert.equal((await probe(ta, '/probe/avocat')).status, 200);
   assert.equal((await probe(tc, '/probe/avocat')).status, 403);
   for (const path of ['/auth/2fa/setup', '/auth/2fa/enable', '/auth/2fa/disable']) {
-    const r = await call(required, path, { token: tc, attest: false, body: path.endsWith('enable') ? { code: '123456' } : undefined });
-    assert.deepEqual([r.status, r.body.code], [403, 'TOTP_RETIRED'], path);
+    for (const token of [tc, undefined]) {
+      // Route absent: 404 before any guard, authenticated or not.
+      const r = await call(required, path, { token, attest: false, body: path.endsWith('enable') ? { code: '123456' } : undefined });
+      assert.equal(r.status, 404, `${path} ${token ? 'authenticated' : 'anonymous'}`);
+    }
   }
-  assert.equal((await call(required, '/auth/me', { method: 'GET', token: tc, attest: false })).status, 200);
+  const stored = await db.user.findUniqueOrThrow({ where: { id: collab.id }, select: { twoFactorEnabled: true, twoFactorSecret: true } });
+  assert.deepEqual(stored, { twoFactorEnabled: false, twoFactorSecret: null }, 'no TOTP state written');
+  const me = await call(required, '/auth/me', { method: 'GET', token: tc, attest: false });
+  assert.equal(me.status, 200);
+  assert.ok(!('twoFactorEnabled' in me.body));
 });
 
 // ------------------------------------------------------------------------------------------ limits
@@ -483,13 +504,13 @@ test('D-03 : 10 échecs OTP cumulés / 15 min bloquent même un code correct', a
 
 test('D-08 : limite par IP persistante (survit à un redémarrage), seuils ajustables', async () => {
   const ip = newIp();
-  let app = await startApp('REQUIRED', { env: { AUTH_RATE_LIMIT_LOGIN_ATTEMPT_IP: '3/300' } });
+  let app = await startApp({ env: { AUTH_RATE_LIMIT_LOGIN_ATTEMPT_IP: '3/300' } });
   try {
     for (let i = 0; i < 3; i++) assert.equal((await call(app, '/auth/login', { body: { email: `x${i}@cabinet.test`, password: 'faux' }, ip })).status, 401);
     const r = await call(app, '/auth/login', { body: { email: 'y@cabinet.test', password: 'faux' }, ip });
     assert.deepEqual([r.status, r.body.code], [429, 'IP_RATE_LIMITED']);
   } finally { await app.app.close(); }
-  app = await startApp('REQUIRED', { env: { AUTH_RATE_LIMIT_LOGIN_ATTEMPT_IP: '3/300' } });   // simulated restart
+  app = await startApp({ env: { AUTH_RATE_LIMIT_LOGIN_ATTEMPT_IP: '3/300' } });   // simulated restart
   try {
     assert.equal((await call(app, '/auth/login', { body: { email: 'z@cabinet.test', password: 'faux' }, ip })).body.code, 'IP_RATE_LIMITED');
     assert.equal((await call(app, '/auth/login', { body: { email: 'z@cabinet.test', password: 'faux' }, ip: newIp() })).status, 401);

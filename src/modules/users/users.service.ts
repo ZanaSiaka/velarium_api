@@ -10,16 +10,10 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { UpdateUserDto } from './dto/update-user.dto';
 
 import { UpdateUserProfileDto } from './dto/update-user-profile.dto';
+import { USER_ADMIN_SELECT, USER_DETAIL_SELECT, UserAdminView, UserDetailView } from './user-response.contract';
 
-function toPublicUser(user: any) {
-  const {
-    passwordHash: _passwordHash,
-    twoFactorSecret: _twoFactorSecret,
-    ...rest
-  } = user;
-
-  return rest;
-}
+// DEV-01.6d.2 — every serialized user goes through an explicit Prisma `select` (allow-list,
+// user-response.contract.ts). The former "full row minus passwordHash/twoFactorSecret" is removed.
 
 @Injectable()
 export class UsersService {
@@ -36,12 +30,11 @@ export class UsersService {
     });
   }
 
-  async findAllAdmin() {
-    const users = await this.prisma.user.findMany({
+  findAllAdmin(): Promise<UserAdminView[]> {
+    return this.prisma.user.findMany({
       orderBy: { name: 'asc' },
+      select: USER_ADMIN_SELECT,
     });
-
-    return users.map(toPublicUser);
   }
 
   /**
@@ -62,7 +55,7 @@ export class UsersService {
   }
 
   /** Profile fields only (`name`). Never role, active, email, password or security fields. */
-  async updateProfile(id: string, dto: UpdateUserProfileDto) {
+  async updateProfile(id: string, dto: UpdateUserProfileDto): Promise<UserAdminView> {
     const name = typeof dto.name === 'string' ? dto.name.trim() : '';
     if (!name || name.length > 255) {
       throw new BadRequestException('Nom invalide.');
@@ -77,35 +70,17 @@ export class UsersService {
       throw new NotFoundException('Utilisateur introuvable.');
     }
 
-    const user = await this.prisma.user.update({
+    return this.prisma.user.update({
       where: { id },
       data: { name },
+      select: USER_ADMIN_SELECT,
     });
-
-    return toPublicUser(user);
   }
 
-  async findOne(id: string) {
+  async findOne(id: string): Promise<UserDetailView> {
     const user = await this.prisma.user.findUnique({
       where: { id },
-      include: {
-        contrats: {
-          orderBy: {
-            dateDebut: 'desc',
-          },
-          include: {
-            pieces: true,
-          },
-        },
-        pieces: {
-          orderBy: {
-            createdAt: 'desc',
-          },
-          include: {
-            contrat: true,
-          },
-        },
-      },
+      select: USER_DETAIL_SELECT,
     });
 
     if (!user) {
@@ -114,6 +89,6 @@ export class UsersService {
       );
     }
 
-    return toPublicUser(user);
+    return user;
   }
 }

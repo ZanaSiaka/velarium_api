@@ -1,5 +1,4 @@
-import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { AUTH_2FA_MODE, Auth2faMode } from '../auth/login-security/auth-2fa-mode';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { AuthSessionService } from '../auth/login-security/auth-session.service';
 import { LoginChallengeService } from '../auth/login-security/login-challenge.service';
 import { Prisma, Role } from '../../../generated/prisma/client';
@@ -27,8 +26,7 @@ export class UserAdministrationService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly authorization: InvitationAuthorizationService,
-    // DEV-01.4 — mandatory 2FA: deactivation also revokes sessions and challenges (REQUIRED mode only).
-    @Inject(AUTH_2FA_MODE) private readonly mode: Auth2faMode,
+    // DEV-01.4 — mandatory 2FA: deactivation also revokes sessions and challenges.
     private readonly challenges: LoginChallengeService,
     private readonly sessions: AuthSessionService,
   ) {}
@@ -84,10 +82,8 @@ export class UserAdministrationService {
       const revoked = await revokeInvitationCapabilitiesOf(tx, { userId: target.id, actorId, currentAuthorityVersion: capabilities.authorityVersion, pending });
       // DEV-01.4 — same transaction, target row already FOR UPDATE (lock order User → LoginChallenge → AuthSession).
       // A later reactivation restores NO session: a new OTP login is required.
-      if (this.mode === 'REQUIRED') {
-        await this.challenges.revokeAllForUser(target.id, 'ACCOUNT_INACTIVE', tx);
-        await this.sessions.revokeAllForUser(target.id, 'ACCOUNT_DEACTIVATED', tx);
-      }
+      await this.challenges.revokeAllForUser(target.id, 'ACCOUNT_INACTIVE', tx);
+      await this.sessions.revokeAllForUser(target.id, 'ACCOUNT_DEACTIVATED', tx);
       return { user, ...revoked };
     });
   }

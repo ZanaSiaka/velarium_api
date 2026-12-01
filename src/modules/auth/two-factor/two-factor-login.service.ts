@@ -36,7 +36,7 @@ const dispatchBody = (result: OtpDispatchResult) => ({
 });
 
 /**
- * DEV-01.4 — two-step login (REQUIRED mode only; the controller never calls it in LEGACY mode).
+ * DEV-01.4 — two-step login. DEV-01.6d.2: the ONLY login of the application (no other mode exists).
  *
  * Every step runs its rate limits FIRST (persistent, atomic, keyed by HMAC tags), then the action.
  * Failure-only limits use reservations released when the action did not count. No PostgreSQL lock or

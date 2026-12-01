@@ -1,9 +1,14 @@
-// DEV-01.4 — unit tests: transitional switch, rate-limit table, HTTP error contract. No database, no network.
+// DEV-01.4 — unit tests: configuration (DEV-01.6d.2: D-1 compatibility check, D-3 secrets), rate-limit
+// table, HTTP error contract. No database, no network.
 // Run: node --import tsx --test test/auth-dev01-4-policy.test.ts
 import 'reflect-metadata';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Auth2faConfigurationError, readAuth2faMode } from '../src/modules/auth/login-security/auth-2fa-mode';
+import { randomBytes } from 'node:crypto';
+import { assertAuth2faCompatibility, Auth2faConfigurationError } from '../src/modules/auth/login-security/auth-2fa-mode';
+import { assertAuth2faSecurityConfiguration, JWT_SECRET_MIN_BYTES } from '../src/modules/auth/two-factor/auth-2fa-startup.check';
+import { LoginOtpKeyring } from '../src/modules/auth/login-security/login-otp-crypto';
+import { USER_ADMIN_SELECT, USER_DETAIL_SELECT, FORBIDDEN_USER_RESPONSE_FIELDS } from '../src/modules/users/user-response.contract';
 import { AuthRateLimitConfigurationError, DEFAULT_AUTH_RATE_LIMITS, maxRateLimitWindowMs, readAuthRateLimits } from '../src/modules/auth/login-security/auth-rate-limit-policy';
 import { RateLimitExceededError } from '../src/modules/auth/login-security/auth-rate-limiter.service';
 import { LoginChallengeError } from '../src/modules/auth/login-security/login-security-errors';
@@ -13,12 +18,55 @@ import { AUTH_ERROR, AuthHttpException, toAuthHttpError } from '../src/modules/a
 
 const MIN = 60_000;
 
-test('Interrupteur : LEGACY par défaut, REQUIRED uniquement sur "true", toute autre valeur refusée', () => {
-  assert.equal(readAuth2faMode({}), 'LEGACY');
-  assert.equal(readAuth2faMode({ AUTH_2FA_REQUIRED: '' }), 'LEGACY');
-  assert.equal(readAuth2faMode({ AUTH_2FA_REQUIRED: 'false' }), 'LEGACY');
-  assert.equal(readAuth2faMode({ AUTH_2FA_REQUIRED: 'true' }), 'REQUIRED');
-  for (const bad of ['TRUE', '1', 'yes', 'on', ' true', 'true ']) assert.throws(() => readAuth2faMode({ AUTH_2FA_REQUIRED: bad }), Auth2faConfigurationError);
+test('D-1 : AUTH_2FA_REQUIRED absente ou "true" acceptée ; false, vide explicite ou autre valeur → refus ; aucun mode', () => {
+  assert.doesNotThrow(() => assertAuth2faCompatibility({}));
+  assert.doesNotThrow(() => assertAuth2faCompatibility({ AUTH_2FA_REQUIRED: undefined }));
+  assert.doesNotThrow(() => assertAuth2faCompatibility({ AUTH_2FA_REQUIRED: 'true' }));
+  for (const bad of ['false', '', 'FALSE', '0', 'TRUE', '1', 'yes', 'on', ' true', 'true ', 'legacy', 'LEGACY']) {
+    assert.throws(() => assertAuth2faCompatibility({ AUTH_2FA_REQUIRED: bad }), (e: Error) => e instanceof Auth2faConfigurationError && (e as Auth2faConfigurationError).reason === 'AUTH_2FA_REQUIRED', JSON.stringify(bad));
+  }
+  // The module no longer exports any mode reader: nothing can select a password-only flow.
+  const exported = Object.keys(require('../src/modules/auth/login-security/auth-2fa-mode'));
+  assert.deepEqual(exported.sort(), ['AUTH_2FA_ENV', 'Auth2faConfigurationError', 'assertAuth2faCompatibility'].sort());
+});
+
+test('D-3 : JWT_SECRET ≥ 32 octets, attestation valide et distincte ; jamais de valeur dans l’erreur', () => {
+  const ok = { JWT_SECRET: randomBytes(48).toString('base64url'), TRUSTED_CLIENT_IP_ATTESTATION_SECRET: randomBytes(32).toString('base64url') };
+  assert.equal(JWT_SECRET_MIN_BYTES, 32);
+  assert.doesNotThrow(() => assertAuth2faSecurityConfiguration(ok));
+  assert.doesNotThrow(() => assertAuth2faSecurityConfiguration({ ...ok, JWT_SECRET: 'x'.repeat(32) }), 'exactly 32 bytes');
+  const reason = (env: Record<string, string | undefined>) => { try { assertAuth2faSecurityConfiguration(env); return null; } catch (e) { assert.ok(e instanceof Auth2faConfigurationError); for (const v of Object.values(env)) if (v && v.length > 8) assert.ok(!(e as Error).message.includes(v), 'no value in the error'); return (e as Auth2faConfigurationError).reason; } };
+  assert.equal(reason({ ...ok, JWT_SECRET: undefined }), 'JWT_SECRET');
+  assert.equal(reason({ ...ok, JWT_SECRET: '' }), 'JWT_SECRET');
+  assert.equal(reason({ ...ok, JWT_SECRET: 'x'.repeat(31) }), 'JWT_SECRET', '31 bytes refused');
+  assert.equal(reason({ ...ok, JWT_SECRET: 'é'.repeat(15) }), 'JWT_SECRET', '30 bytes (15 characters) refused');
+  assert.equal(reason({ ...ok, TRUSTED_CLIENT_IP_ATTESTATION_SECRET: undefined }), 'TRUSTED_CLIENT_IP_ATTESTATION_SECRET');
+  assert.equal(reason({ ...ok, TRUSTED_CLIENT_IP_ATTESTATION_SECRET: 'court' }), 'TRUSTED_CLIENT_IP_ATTESTATION_SECRET');
+  assert.equal(reason({ ...ok, TRUSTED_CLIENT_IP_ATTESTATION_SECRET: ok.JWT_SECRET }), 'TRUSTED_CLIENT_IP_ATTESTATION_SECRET', 'must differ from JWT_SECRET');
+  assert.equal(reason({ ...ok, AUTH_2FA_REQUIRED: 'false' }), 'AUTH_2FA_REQUIRED');
+  assert.equal(reason({ ...ok, AUTH_2FA_REQUIRED: '' }), 'AUTH_2FA_REQUIRED');
+});
+
+test('D-3 : trousseau OTP — format, version active, secret étranger (JWT, AUTH_SECRET, attestation) refusés', () => {
+  const key = randomBytes(32).toString('hex');
+  const ready = (env: Record<string, string>) => { try { new LoginOtpKeyring(env).assertReady(); return true; } catch { return false; } };
+  assert.equal(ready({ AUTH_OTP_KEYRING: `1:${key}`, AUTH_OTP_ACTIVE_KEY_VERSION: '1' }), true);
+  assert.equal(ready({ AUTH_OTP_KEYRING: `1:${key}`, AUTH_OTP_ACTIVE_KEY_VERSION: '2' }), false, 'active version absent');
+  assert.equal(ready({ AUTH_OTP_KEYRING: '1:abcd', AUTH_OTP_ACTIVE_KEY_VERSION: '1' }), false, 'too short');
+  assert.equal(ready({ AUTH_OTP_KEYRING: `1:${'ab'.repeat(32)}`, AUTH_OTP_ACTIVE_KEY_VERSION: '1' }), false, 'trivial key');
+  assert.equal(ready({ AUTH_OTP_KEYRING: '', AUTH_OTP_ACTIVE_KEY_VERSION: '1' }), false);
+  assert.equal(ready({ AUTH_OTP_KEYRING: `1:${key}`, AUTH_OTP_ACTIVE_KEY_VERSION: '1', JWT_SECRET: key }), false, 'foreign secret (JWT) reused');
+  assert.equal(ready({ AUTH_OTP_KEYRING: `1:${key}`, AUTH_OTP_ACTIVE_KEY_VERSION: '1', AUTH_SECRET: key }), false, 'foreign secret (AUTH_SECRET) reused');
+});
+
+test('Contrat des réponses utilisateur : liste blanche explicite, aucun champ sensible sélectionnable', () => {
+  assert.deepEqual(Object.keys(USER_ADMIN_SELECT).sort(), ['active', 'createdAt', 'email', 'id', 'image', 'name', 'role', 'updatedAt']);
+  assert.deepEqual(Object.keys(USER_DETAIL_SELECT).sort(), ['active', 'contrats', 'createdAt', 'email', 'id', 'image', 'name', 'pieces', 'role', 'updatedAt']);
+  for (const select of [USER_ADMIN_SELECT, USER_DETAIL_SELECT]) {
+    for (const field of FORBIDDEN_USER_RESPONSE_FIELDS) assert.ok(!(field in select), field);
+  }
+  // Nested relations never pull a User back (no passwordHash through contrat/pieces).
+  assert.ok(!JSON.stringify(USER_DETAIL_SELECT).includes('"user"'));
 });
 
 test('Seuils D-03 / D-08 par défaut (décisions validées)', () => {

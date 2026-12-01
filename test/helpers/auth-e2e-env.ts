@@ -21,5 +21,6 @@ Object.assign(process.env, {
   BREVO_HTTP_TIMEOUT_MS: '10000',
   INVITATION_EMAIL_TIMEZONE: 'Africa/Abidjan',
 });
+// DEV-01.6d.2: compatibility variable ABSENT by default (accepted, 2FA mandatory by construction).
 delete process.env.AUTH_2FA_REQUIRED;
 for (const name of Object.keys(process.env)) if (name.startsWith('AUTH_RATE_LIMIT_')) delete process.env[name];
