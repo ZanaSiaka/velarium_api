@@ -11,21 +11,9 @@ import { financeReadTransaction, lockTreasuryAccounts, treasuryTransaction } fro
 import { readWithdrawnImputations, serializeImputationHistory } from '../../common/finance/imputation-history';
 import { readInvoiceTree, readInvoiceTrees } from '../../common/finance/billing-tree-read';
 import { allocateBillingNumber, billingAmount, lockBillingRows, openingFeeSettlement, openingFeeSettlementLog, readInvoiceBalance, resolveInvoiceStatus, serializeBillingInvoice } from '../../common/finance/billing';
+import { assertPaymentMethodAllowed } from '../../common/finance/payment-methods';
 import { receiptDisplayFromInvoice } from '../../common/finance/receipt-display';
 import { assertSameRequest, idempotentId, normalizedText, requireIdempotencyKey, sameMoney, sameOptionalDate } from '../../common/finance/idempotency';
-
-function allowedMethods(type: string, configured: MoyenOperationCompte[]) {
-  const modern = configured.filter(method => method !== 'CARTE' && method !== 'MOBILE_MONEY');
-  if (modern.length) return modern;
-  switch (type) {
-    case 'BANCAIRE': return [MoyenOperationCompte.VIREMENT, MoyenOperationCompte.CHEQUE];
-    case 'EPARGNE': return [MoyenOperationCompte.VIREMENT];
-    case 'MOBILE_MONEY': return [MoyenOperationCompte.ORANGE_MONEY, MoyenOperationCompte.WAVE, MoyenOperationCompte.MTN_MONEY, MoyenOperationCompte.MOOV_MONEY];
-    case 'CARTE_BANCAIRE': return [MoyenOperationCompte.PAIEMENT_CARTE];
-    case 'ESPECES': return [MoyenOperationCompte.ESPECES];
-    default: return [];
-  }
-}
 
 @Injectable()
 export class FacturesService {
@@ -179,7 +167,7 @@ export class FacturesService {
       if (!account) throw new NotFoundException('Compte d’encaissement introuvable.');
       if (!account.active || account.devise !== 'XOF') throw new BadRequestException('Le compte doit être actif et en XOF.');
       const method = dto.moyenPaiement as MoyenOperationCompte;
-      if (!allowedMethods(account.type, account.moyensOperation).some(value => value === method)) throw new BadRequestException('Le moyen de paiement n’est pas autorisé pour ce compte.');
+      assertPaymentMethodAllowed(account, method);
       const movement = await tx.mouvementFinance.create({ data: {
         id: paymentId, type: 'ENTREE', montant: amount, categorie: 'PAIEMENT_FACTURE', source: 'PAIEMENT_FACTURE',
         sourceLibelle: 'Paiement de la facture ' + invoice.numero, sourceReference: invoice.numero, tiers: invoice.client.nom,

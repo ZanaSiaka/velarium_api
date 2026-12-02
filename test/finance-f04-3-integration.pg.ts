@@ -40,7 +40,7 @@ const account = async (nom: string, soldeInitial = '0.00', devise = 'XOF') =>
 const transferTo = (from: string, to: string, montant: number) =>
   finance.createManualMouvement({ type: 'TRANSFERT', montant, categorie: 'AUTRE', caisseId: from, caisseDestinationId: to, moyenPaiement: 'VIREMENT', date: '2026-11-22' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
 const exitFrom = (caisseId: string, montant: number) =>
-  finance.createManualMouvement({ type: 'SORTIE', montant, categorie: 'ACHAT', caisseId, source: 'ACHAT', date: '2026-11-22' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'SORTIE', montant, categorie: 'ACHAT', caisseId, source: 'ACHAT', date: '2026-11-22' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
 const cancel = (cibleId: string, actor = u.comptable, key = randomUUID(), motif = MOTIF) => cancellations.cancel({ cible: 'MOUVEMENT', cibleId, motif }, actor, key);
 const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any)).soldeExact;
 const statusOf = (r: PromiseSettledResult<unknown>) => (r.status === 'fulfilled' ? 200 : (r.reason?.getStatus?.() ?? r.reason?.code ?? 'ERR'));
@@ -221,11 +221,11 @@ test('PG — contre-passation d’un transfert non annulable ; seconde contre-pa
 
 test('PG — non-régression F04.2 / F03 : annulation d’entrée et idempotence de création de transfert inchangées', async () => {
   const A = await account('Reg A', '0.00'), B = await account('Reg B');
-  const entry = await finance.createManualMouvement({ type: 'ENTREE', montant: 900, categorie: 'DEPOT', caisseId: A, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-22' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  const entry = await finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'ENTREE', montant: 900, categorie: 'DEPOT', caisseId: A, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-22' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
   const cancelled = await cancel(entry.id);
   assert.equal(cancelled.contrePassations[0].type, 'SORTIE');
   assert.equal(await balance(A), '0.00');
-  await finance.createManualMouvement({ type: 'ENTREE', montant: 900, categorie: 'DEPOT', caisseId: A, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-22' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  await finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'ENTREE', montant: 900, categorie: 'DEPOT', caisseId: A, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-22' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
   const key = randomUUID();
   const dto = { type: 'TRANSFERT', montant: 100, categorie: 'AUTRE', caisseId: A, caisseDestinationId: B, date: '2026-11-22' } as any;
   const [x, y] = await Promise.all([finance.createManualMouvement(dto, u.comptable, 'COMPTABLE' as any, key), finance.createManualMouvement(dto, u.comptable, 'COMPTABLE' as any, key)]);

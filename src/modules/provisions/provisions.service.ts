@@ -13,6 +13,7 @@ import { ACTIVE_IMPUTATION_WHERE } from '../../common/finance/imputation-history
 import { readProvisionResult } from '../../common/finance/billing-tree-read';
 import { assertSameRequest, idempotentId, normalizedText, requireIdempotencyKey, sameMoney, sameOptionalDate } from '../../common/finance/idempotency';
 import { displaySetting, sameReceiptDisplay } from '../factures/facture-display-currency';
+import { assertPaymentMethodAllowed } from '../../common/finance/payment-methods';
 import { receiptDisplayFromRequest } from '../../common/finance/receipt-display';
 
 /** Shape returned by POST /provisions (creation and replay). Unchanged from the previous inline include. */
@@ -51,72 +52,6 @@ export class ProvisionsService {
     if (!user?.active) throw new ForbiddenException('Compte absent ou inactif.');
     this.financePermissions.require(this.financePermissions.canCreateMouvement(user.role), 'Imputation de provision non autorisée.');
   }
-  private getMoyensAutorises(
-    typeCompte: string,
-    moyensConfigures:
-      MoyenOperationCompte[],
-  ): MoyenOperationCompte[] {
-    /**
-     * CARTE et MOBILE_MONEY sont des
-     * valeurs legacy.
-     *
-     * Elles ne doivent plus être utilisées
-     * pour de nouveaux encaissements.
-     */
-    const moyensModernes =
-      moyensConfigures.filter(
-        (moyen) =>
-          moyen !==
-          MoyenOperationCompte.CARTE &&
-          moyen !==
-          MoyenOperationCompte.MOBILE_MONEY,
-      );
-
-    /**
-     * Si le compte possède déjà une
-     * configuration moderne explicite,
-     * celle-ci est prioritaire.
-     */
-    if (
-      moyensModernes.length > 0
-    ) {
-      return moyensModernes;
-    }
-
-    /**
-     * Compatibilité temporaire avec
-     * les comptes existants.
-     */
-    switch (typeCompte) {
-      case 'BANCAIRE':
-        return [
-          MoyenOperationCompte.VIREMENT,
-          MoyenOperationCompte.CHEQUE,
-        ];
-
-      case 'MOBILE_MONEY':
-        return [
-          MoyenOperationCompte.ORANGE_MONEY,
-          MoyenOperationCompte.WAVE,
-          MoyenOperationCompte.MTN_MONEY,
-          MoyenOperationCompte.MOOV_MONEY,
-        ];
-
-      case 'CARTE_BANCAIRE':
-        return [
-          MoyenOperationCompte.PAIEMENT_CARTE,
-        ];
-
-      case 'ESPECES':
-        return [
-          MoyenOperationCompte.ESPECES,
-        ];
-
-      default:
-        return [];
-    }
-  }
-
   // ============================================================
   // LISTE DES PROVISIONS
   // ============================================================
@@ -279,24 +214,7 @@ export class ProvisionsService {
             // COMPATIBILITE COMPTE / MOYEN
             // ====================================================
 
-            const moyensAutorises =
-              this
-                .getMoyensAutorises(
-                  caisse.type,
-                  caisse
-                    .moyensOperation,
-                );
-
-            if (
-              !moyensAutorises
-                .includes(
-                  dto.moyenPaiement,
-                )
-            ) {
-              throw new BadRequestException(
-                `Le moyen de paiement ${dto.moyenPaiement} n’est pas autorisé pour le compte sélectionné.`,
-              );
-            }
+            assertPaymentMethodAllowed(caisse, dto.moyenPaiement);
 
             // ====================================================
             // NUMERO DU RECU

@@ -177,7 +177,7 @@ test('PG — affectation historique, provision sans mouvement, solde insuffisant
   await assert.rejects(cancel(orphan), (e: any) => e.getResponse().code === 'DONNEE_HISTORIQUE_INCOHERENTE');
   const poor = await account('Pauvre F04.5');
   const drained = await newProvision(dossier, 400, poor);
-  await finance.createManualMouvement({ type: 'SORTIE', montant: 150, categorie: 'FOURNITURES', caisseId: poor, source: 'ACHAT', date: '2026-11-21' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  await finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'SORTIE', montant: 150, categorie: 'FOURNITURES', caisseId: poor, source: 'ACHAT', date: '2026-11-21' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
   const ins = await preview(drained);
   assert.deepEqual([ins.blocages.map((b: any) => b.code), ins.soldeActuelExact], [['SOLDE_INSUFFISANT'], '250.00']);
   await assert.rejects(cancel(drained), (e: any) => e.getStatus() === 422 && e.getResponse().code === 'SOLDE_INSUFFISANT');

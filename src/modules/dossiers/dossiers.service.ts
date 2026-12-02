@@ -47,6 +47,7 @@ import { FinancePermissionService } from '../finance/finance-permission.service'
 
 import { readDossierFinance } from './dossier-finance-read';
 
+import { assertPaymentMethodAllowed } from '../../common/finance/payment-methods';
 import { NotificationsService } from '../notifications/notifications.service';
 import { dedupeKeyOf } from '../notifications/notification.contracts';
 
@@ -556,84 +557,8 @@ export class DossiersService {
               );
             }
 
-            // ====================================================
-            // MOYENS MODERNES CONFIGURES SUR LE COMPTE
-            // ====================================================
-
-            const moyensModernes =
-              caisse.moyensOperation.filter(
-                (
-                  moyen,
-                ) =>
-                  moyen !==
-                  MoyenOperationCompte.CARTE &&
-                  moyen !==
-                  MoyenOperationCompte.MOBILE_MONEY,
-              );
-
-            let moyensAutorises =
-              moyensModernes;
-
-            // ====================================================
-            // COMPATIBILITE PAR DEFAUT
-            //
-            // Utile pendant la transition des anciens comptes.
-            // ====================================================
-
-            if (
-              moyensAutorises.length ===
-              0
-            ) {
-              switch (
-              caisse.type
-              ) {
-                case 'BANCAIRE':
-                  moyensAutorises =
-                    [
-                      MoyenOperationCompte.VIREMENT,
-                      MoyenOperationCompte.CHEQUE,
-                    ];
-                  break;
-
-                case 'MOBILE_MONEY':
-                  moyensAutorises =
-                    [
-                      MoyenOperationCompte.ORANGE_MONEY,
-                      MoyenOperationCompte.WAVE,
-                      MoyenOperationCompte.MTN_MONEY,
-                      MoyenOperationCompte.MOOV_MONEY,
-                    ];
-                  break;
-
-                case 'CARTE_BANCAIRE':
-                  moyensAutorises =
-                    [
-                      MoyenOperationCompte.PAIEMENT_CARTE,
-                    ];
-                  break;
-
-                case 'ESPECES':
-                  moyensAutorises =
-                    [
-                      MoyenOperationCompte.ESPECES,
-                    ];
-                  break;
-
-                default:
-                  moyensAutorises =
-                    [];
-              }
-            }
-
-            if (
-              !moyensAutorises.includes(
-                moyenPaiement,
-              )
-            ) {
-              throw new BadRequestException(
-                `Le moyen de paiement ${moyenPaiement} n’est pas autorisé pour le compte sélectionné.`,
-              );
-            }
+            // DEV-11 — same compatibility rule as every other circuit (EPARGNE / VIREMENT included).
+            assertPaymentMethodAllowed(caisse, moyenPaiement);
           }
 
           // ======================================================

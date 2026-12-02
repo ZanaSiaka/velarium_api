@@ -40,7 +40,7 @@ before(async () => {
   const client = await prisma.client.create({ data: { nom: 'Client test' } });
   const dossier = await prisma.dossier.create({ data: { reference: `F03-${Date.now()}`, clientId: client.id, avocatResponsableId: user.id, natureAffaire: 'Conseil', typeDossier: 'CIVIL' } });
   const accountA = await prisma.caisse.create({ data: { nom: 'Banque test', type: 'BANCAIRE', devise: 'XOF', soldeInitial: '1000000.00', moyensOperation: ['VIREMENT', 'CHEQUE'] } });
-  const accountB = await prisma.caisse.create({ data: { nom: 'Espèces test', type: 'ESPECES', devise: 'XOF', soldeInitial: '0.00', moyensOperation: ['ESPECES'] } });
+  const accountB = await prisma.caisse.create({ data: { nom: 'Espèces test', type: 'ESPECES', devise: 'XOF', soldeInitial: '100000.00', moyensOperation: ['ESPECES'] } });
   Object.assign(ids, { user: user.id, client: client.id, dossier: dossier.id, accountA: accountA.id, accountB: accountB.id });
 });
 
@@ -52,7 +52,7 @@ const reasons = (results: PromiseSettledResult<unknown>[]) => results.filter((r)
 
 test(`PG — mouvement manuel : ${PARALLEL} requêtes concurrentes, même clé → 1 mouvement, 1 journal`, async () => {
   const key = randomUUID();
-  const dto = { type: 'ENTREE', montant: 1234.56, categorie: 'DEPOT', caisseId: ids.accountA, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-20' } as any;
+  const dto = { moyenPaiement: 'VIREMENT', type: 'ENTREE', montant: 1234.56, categorie: 'DEPOT', caisseId: ids.accountA, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-20' } as any;
   const results = await settle(Array.from({ length: PARALLEL }, () => finance.createManualMouvement(dto, ids.user, 'AVOCAT' as any, key)));
   assert.deepEqual(reasons(results), []);
   assert.equal(new Set(fulfilled(results).map(r => r.id)).size, 1);
@@ -123,7 +123,7 @@ test(`PG — création de dossier avec frais : ${PARALLEL} requêtes concurrente
 
 test('PG — dépense de dossier : mécanisme existant, requêtes concurrentes → 1 dépense', async () => {
   const key = randomUUID();
-  const dto = { categorie: 'TRANSPORT', motif: 'Taxi', montant: 2500, date: '2026-11-20', caisseId: ids.accountA } as any;
+  const dto = { categorie: 'TRANSPORT', motif: 'Taxi', montant: 2500, date: '2026-11-20', caisseId: ids.accountB } as any;
   const results = await settle(Array.from({ length: PARALLEL }, () => finance.createDossierExpense(ids.dossier, dto, ids.user, 'AVOCAT' as any, key)));
   assert.deepEqual(reasons(results), []);
   assert.equal(await prisma.mouvementFinance.count({ where: { id: `dossier-expense-${key}` } }), 1);

@@ -137,6 +137,8 @@ function seed(store: Store) {
   store.table('caisse').set('acc-a', { id: 'acc-a', nom: 'Banque', type: 'BANCAIRE', devise: 'XOF', active: true, soldeInitial: D('1000.00'), institution: null,
     identifiant: null, titulaire: null, moyensOperation: ['VIREMENT', 'CHEQUE'], createdAt: NOW, updatedAt: NOW });
   store.table('caisse').set('acc-b', { ...store.table('caisse').get('acc-a'), id: 'acc-b', nom: 'Caisse' });
+  // DEV-11 — dossier expenses are paid from a physical cash account only.
+  store.table('caisse').set('acc-cash', { ...store.table('caisse').get('acc-a'), id: 'acc-cash', nom: 'Caisse espèces', type: 'ESPECES', moyensOperation: ['ESPECES'] });
   store.table('dossier').set('dos-1', { id: 'dos-1', reference: 'D-001', clientId: 'cli-1', client: { id: 'cli-1', nom: 'Client' } });
   // FINANCE F04.7.2d — the authors referenced by the movements (a foreign key in the real database): the
   // relations of a created movement are now read after the write instead of being returned by the fake include.
@@ -151,7 +153,7 @@ function services(store: Store) {
     provisions: new ProvisionsService(prisma, new FinancePermissionService(), {} as any), factures: new FacturesService(prisma, activityLog) };
 }
 
-const entry = (over: Row = {}) => ({ type: 'ENTREE', montant: 150, categorie: 'DEPOT', caisseId: 'acc-a', source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-20', ...over }) as any;
+const entry = (over: Row = {}) => ({ type: 'ENTREE', montant: 150, categorie: 'DEPOT', caisseId: 'acc-a', moyenPaiement: 'VIREMENT', source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-20', ...over }) as any;
 const isConflict = (e: any) => e?.getStatus?.() === 409 && e.message === IDEMPOTENCY_CONFLICT_MESSAGE;
 const balance = async (finance: FinanceService, id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any, undefined as any)).soldeExact;
 
@@ -234,7 +236,7 @@ test('Soldes : une relecture ne change pas le solde ; transfert et sortie calcul
 test('Dépenses de dossier : mécanisme existant inchangé (même clé → une seule dépense)', async () => {
   const store = new Store(); seed(store); const { finance } = services(store); const key = randomUUID();
   store.table('user').set('u1', { id: 'u1', active: true, role: 'COMPTABLE' });
-  const dto = { categorie: 'TRANSPORT', motif: 'Taxi', montant: 20, date: '2026-11-20', caisseId: 'acc-a' } as any;
+  const dto = { categorie: 'TRANSPORT', motif: 'Taxi', montant: 20, date: '2026-11-20', caisseId: 'acc-cash' } as any;
   const a = await finance.createDossierExpense('dos-1', dto, 'u1', 'COMPTABLE' as any, key);
   const b = await finance.createDossierExpense('dos-1', dto, 'u1', 'COMPTABLE' as any, key);
   assert.equal(a.id, `dossier-expense-${key}`);
@@ -292,7 +294,11 @@ test('Paiement : relecture après solde soldé → résultat initial (pas d’er
   const invoice: any = await factures.create(invoiceDto(), 'u1', randomUUID());
   const key = randomUUID();
   const dto = { montant: 1180, caisseId: 'acc-a', moyenPaiement: 'VIREMENT', datePaiement: '2026-11-20' } as any;
-  const results = await Promise.all(Array.from({ length: 4 }, () => factures.addPaiement(invoice.id, dto, 'u1', key)));
+  // DEV-05 — the receipt number is allocated under a PostgreSQL advisory lock that this in-memory fake does not have: a
+  // losing concurrent request ends in the documented CONFLIT_CONCURRENCE and is replayed with the same key (the real
+  // concurrency is proven on PostgreSQL by finance-dev05-payment-receipts.pg.ts).
+  const retried = () => factures.addPaiement(invoice.id, dto, 'u1', key).catch(() => factures.addPaiement(invoice.id, dto, 'u1', key));
+  const results = await Promise.all(Array.from({ length: 4 }, retried));
   const replay: any = await factures.addPaiement(invoice.id, dto, 'u1', key);
   assert.equal(store.count('paiement'), 1);
   assert.equal(store.count('mouvementFinance'), 1);

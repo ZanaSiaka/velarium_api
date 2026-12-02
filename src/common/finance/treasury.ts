@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, ServiceUnavailableException } from '@nestjs/common';
+import { allowedPaymentMethods } from './payment-methods';
 import { Prisma } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CONCURRENCY_CONFLICT_CODE } from './idempotency';
@@ -155,7 +156,7 @@ export async function readTreasuryAccounts(db: Prisma.TransactionClient, ids?: r
 }
 
 export function serializeTreasuryAccount(row: Awaited<ReturnType<typeof readTreasuryAccounts>>[number]) {
-  return { ...row, soldeInitial: row.soldeInitial.toNumber(), totalEntrees: row.totalEntrees.toNumber(),
+  return { ...row, moyensAutorises: allowedPaymentMethods(row), soldeInitial: row.soldeInitial.toNumber(), totalEntrees: row.totalEntrees.toNumber(),
     totalSorties: row.totalSorties.toNumber(), solde: row.solde.toNumber(),
     soldeInitialExact: row.soldeInitial.toFixed(2), totalEntreesExact: row.totalEntrees.toFixed(2),
     totalSortiesExact: row.totalSorties.toFixed(2), soldeExact: row.solde.toFixed(2) };

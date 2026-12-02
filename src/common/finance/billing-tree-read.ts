@@ -780,7 +780,7 @@ export const CANCELLATION_TARGET_SQL = `SELECT ${object(
     paiement: optional('Paiement', 'mp', ID),
     provision: optional('Provision', 'mv', ID),
     fraisOuvertureDossier: optional('FraisOuvertureDossier', 'mf', ID),
-    recuEncaissement: optional('RecuEncaissement', 'mr', ID),
+    recuEncaissement: optional('RecuEncaissement', 'mr', ['id', 'type']),
     contrePassation: optional('MouvementFinance', 'mc', ID),
     annulationOrigine: optional('AnnulationFinanciere', 'mn', ID),
   },
@@ -807,7 +807,7 @@ export async function readCancellationTarget(
     paiement: (v) => decode('Paiement', v, {}, ID),
     provision: (v) => decode('Provision', v, {}, ID),
     fraisOuvertureDossier: (v) => decode('FraisOuvertureDossier', v, {}, ID),
-    recuEncaissement: (v) => decode('RecuEncaissement', v, {}, ID),
+    recuEncaissement: (v) => decode('RecuEncaissement', v, {}, ['id', 'type']),
     contrePassation: (v) => decode('MouvementFinance', v, {}, ID),
     annulationOrigine: (v) => decode('AnnulationFinanciere', v, {}, ID),
   });

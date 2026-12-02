@@ -230,7 +230,7 @@ test('PG — solde insuffisant → 422 sans écriture ; compte désactivé → a
   const poor = await account('Pauvre F04.4');
   const fac = await newInvoice(await newDossier());
   const p = await pay(fac, 1180, poor);
-  await finance.createManualMouvement({ type: 'SORTIE', montant: 1000, categorie: 'ACHAT', caisseId: poor, source: 'ACHAT', date: '2026-11-22' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  await finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'SORTIE', montant: 1000, categorie: 'ACHAT', caisseId: poor, source: 'ACHAT', date: '2026-11-22' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
   await assert.rejects(cancel(p), (e: any) => e.getStatus() === 422 && e.getResponse().code === 'SOLDE_INSUFFISANT');
   assert.deepEqual([(await invoiceState(fac)).statut, await balance(poor)], ['PAYEE', '180.00']);
 
@@ -302,7 +302,7 @@ test('PG — F04.4b.1 : facture {id, numero} sur le mouvement d’encaissement e
   const reversalId = result.contrePassations[0].id;
   await prisma.mouvementFinance.update({ where: { id: reversalId }, data: { sourceLibelle: 'Contre-passation du paiement de la facture FACT-LEURRE' } });
   // Unrelated movements on the same account: manual entry, provision encashment.
-  const manual: any = await finance.createManualMouvement({ type: 'ENTREE', montant: 25, categorie: 'DEPOT', caisseId: bank, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-20' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  const manual: any = await finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'ENTREE', montant: 25, categorie: 'DEPOT', caisseId: bank, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-20' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
   const provision: any = await provisions.create({ dossierId: dossier, montant: 40, caisseId: bank, moyenPaiement: 'VIREMENT', datePaiement: '2026-11-20' } as any, u.comptable, randomUUID());
   const provisionMovementId = (await prisma.provision.findUniqueOrThrow({ where: { id: provision.id } })).mouvementFinanceId!;
 

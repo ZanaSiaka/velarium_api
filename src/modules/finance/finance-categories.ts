@@ -28,3 +28,27 @@ export function assertManualFinanceCategory(category: unknown): void {
   if (isReservedFinanceCategory(category))
     throw new BadRequestException(RESERVED_FINANCE_CATEGORY_MESSAGE);
 }
+
+/**
+ * DEV-11 — manual movements (the transfer circuit is distinct and unchanged).
+ *  - ENTREE: DEPOT, REMBOURSEMENT or AUTRE only;
+ *  - SORTIE: every manual category except DEPOT;
+ *  - AUTRE: the nature must be specified (description);
+ *  - the payment method is mandatory (its compatibility with the account is checked with the account itself).
+ * Reserved categories are refused by assertManualFinanceCategory. Historical rows are never revisited.
+ */
+export const MANUAL_ENTRY_CATEGORIES: readonly CategorieFinance[] = Object.freeze([
+  CategorieFinance.DEPOT, CategorieFinance.REMBOURSEMENT, CategorieFinance.AUTRE,
+]);
+
+export function assertManualMovementRules(dto: { type: string; categorie: CategorieFinance; moyenPaiement?: unknown; description?: string | null }): void {
+  if (dto.type === 'TRANSFERT') return;
+  assertManualFinanceCategory(dto.categorie);
+  if (dto.type === 'ENTREE' && !MANUAL_ENTRY_CATEGORIES.some((category) => category === dto.categorie))
+    throw new BadRequestException('Une entrée ne peut être enregistrée que comme dépôt, remboursement ou autre.');
+  if (dto.type === 'SORTIE' && dto.categorie === CategorieFinance.DEPOT)
+    throw new BadRequestException('Un dépôt est une entrée : choisissez une catégorie de dépense.');
+  if (dto.categorie === CategorieFinance.AUTRE && !dto.description?.trim())
+    throw new BadRequestException('Veuillez préciser la nature de ce mouvement « Autre ».');
+  if (!dto.moyenPaiement) throw new BadRequestException('Le moyen de paiement est obligatoire.');
+}

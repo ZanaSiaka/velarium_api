@@ -36,7 +36,7 @@ const provisions = new ProvisionsService(prisma, financePermissions, cancellatio
 const dashboard = new DashboardService(prisma, financePermissions);
 
 const u = { comptable: '', principal: '', avocat: '', delegue: '', juriste: '' };
-const acc = { main: '', poor: '', inactive: '' };
+const acc = { main: '', poor: '', inactive: '', cash: '' };
 /** DEV-04.3 — a non-XOF account is refused by the database (caisse_devise_xof_check). */
 const xofOnly = (e: any) => /caisse_devise_xof_check/.test(`${e?.message ?? ''} ${JSON.stringify(e?.meta ?? {})}`);
 let dossierId = '';
@@ -45,7 +45,7 @@ const MOTIF = 'Correction d’une erreur de saisie';
 const user = (role: string, name: string) => prisma.user.create({ data: { name, email: `${name}-${randomUUID()}@f04.test`, passwordHash: 'x', role: role as any } });
 const account = (data: Partial<Prisma.CaisseUncheckedCreateInput>) => prisma.caisse.create({ data: { nom: 'Compte', type: 'BANCAIRE', devise: 'XOF', soldeInitial: '0.00', moyensOperation: ['VIREMENT', 'CHEQUE'], ...data } as any });
 const entry = (caisseId: string, montant: number, extra: Record<string, unknown> = {}) =>
-  finance.createManualMouvement({ type: 'ENTREE', montant, categorie: 'DEPOT', caisseId, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-20', ...extra } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'ENTREE', montant, categorie: 'DEPOT', caisseId, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-20', ...extra } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
 const cancel = (cibleId: string, actor = u.comptable, key = randomUUID(), motif = MOTIF) => cancellations.cancel({ cible: 'MOUVEMENT', cibleId, motif }, actor, key);
 const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any)).soldeExact;
 const settle = <T>(calls: Promise<T>[]) => Promise.allSettled(calls);
@@ -65,6 +65,7 @@ before(async () => {
   dossierId = (await prisma.dossier.create({ data: { reference: `F04-${Date.now()}`, clientId: client.id, avocatResponsableId: principal.id, natureAffaire: 'Conseil', typeDossier: 'CIVIL' } })).id;
   acc.main = (await account({ nom: 'Banque F04', soldeInitial: '1000000.00' })).id;
   acc.poor = (await account({ nom: 'Mobile F04' })).id;
+  acc.cash = (await account({ nom: 'Caisse espèces F04', type: 'ESPECES', moyensOperation: ['ESPECES'], soldeInitial: '1000000.00' })).id;
   acc.inactive = (await account({ nom: 'Ancien compte' })).id;
 });
 
@@ -101,15 +102,15 @@ test('PG — entrée manuelle annulée : 1 contre-passation (sortie), original c
 
 test('PG — sortie manuelle annulée : contre-passation en entrée, solde restauré', async () => {
   const before = await balance(acc.main);
-  const exit = await finance.createManualMouvement({ type: 'SORTIE', montant: 25000.5, categorie: 'FOURNITURES', caisseId: acc.main, source: 'ACHAT', date: '2026-11-20' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  const exit = await finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'SORTIE', montant: 25000.5, categorie: 'FOURNITURES', caisseId: acc.main, source: 'ACHAT', date: '2026-11-20' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
   const result = await cancel(exit.id, u.principal);
   assert.equal(result.contrePassations[0].type, 'ENTREE');
   assert.equal(await balance(acc.main), before);
 });
 
 test('PG — dépense de dossier annulée : dossier conservé sur la contre-passation, total des dépenses du dossier net', async () => {
-  const expense = await finance.createDossierExpense(dossierId, { categorie: 'TRANSPORT', motif: 'Taxi audience', montant: 7500, date: '2026-11-20', caisseId: acc.main } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
-  const kept = await finance.createDossierExpense(dossierId, { categorie: 'RESTAURATION', motif: 'Repas client', montant: 12000, date: '2026-11-20', caisseId: acc.main } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  const expense = await finance.createDossierExpense(dossierId, { categorie: 'TRANSPORT', motif: 'Taxi audience', montant: 7500, date: '2026-11-20', caisseId: acc.cash } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  const kept = await finance.createDossierExpense(dossierId, { categorie: 'RESTAURATION', motif: 'Repas client', montant: 12000, date: '2026-11-20', caisseId: acc.cash } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
   const preview = await cancellations.preview('MOUVEMENT', expense.id, u.comptable);
   assert.equal(preview.nature, 'DEPENSE_DOSSIER');
   const result = await cancel(expense.id);
@@ -179,7 +180,7 @@ test('PG — même clé avec un autre motif ou un autre auteur → 409, aucune �
 // ---------------------------------------------------------------- 12–14: balance and accounts
 test('PG — solde insuffisant → 422 SOLDE_INSUFFISANT, aucune écriture ; jamais de solde négatif', async () => {
   const original = await entry(acc.poor, 50000);
-  await finance.createManualMouvement({ type: 'SORTIE', montant: 30000, categorie: 'ACHAT', caisseId: acc.poor, source: 'ACHAT', date: '2026-11-20' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  await finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'SORTIE', montant: 30000, categorie: 'ACHAT', caisseId: acc.poor, source: 'ACHAT', date: '2026-11-20' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
   const preview = await cancellations.preview('MOUVEMENT', original.id, u.comptable);
   assert.deepEqual(preview.blocages.map(b => b.code), ['SOLDE_INSUFFISANT']);
   await assert.rejects(cancel(original.id), (e: any) => e.getStatus() === 422 && e.getResponse().code === 'SOLDE_INSUFFISANT');
@@ -188,7 +189,7 @@ test('PG — solde insuffisant → 422 SOLDE_INSUFFISANT, aucune écriture ; jam
 });
 
 test('PG — compte désactivé : contre-passation autorisée, le compte reste désactivé et refuse les opérations ordinaires', async () => {
-  const original = await finance.createManualMouvement({ type: 'SORTIE', montant: 0.01, categorie: 'FRAIS_BANCAIRES', caisseId: acc.main, source: 'AUTRE', sourceLibelle: 'Frais', date: '2026-11-20' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
+  const original = await finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'SORTIE', montant: 0.01, categorie: 'FRAIS_BANCAIRES', caisseId: acc.main, source: 'AUTRE', sourceLibelle: 'Frais', date: '2026-11-20' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
   // Move an exit onto the inactive account through a dedicated movement created while active.
   const exit = await entry(acc.inactive, 100);
   await prisma.caisse.update({ where: { id: acc.inactive }, data: { active: false } });
@@ -280,10 +281,10 @@ test('PG — contraintes SQL : seconde contre-passation, motif court, source CON
 
 // ---------------------------------------------------------------- 24: F02 / F03 preserved
 test('PG — F02/F03 préservés : source CONTRE_PASSATION et catégorie réservée refusées en saisie manuelle ; idempotence F03 intacte', async () => {
-  await assert.rejects(finance.createManualMouvement({ type: 'ENTREE', montant: 10, categorie: 'DEPOT', caisseId: acc.main, source: 'CONTRE_PASSATION', sourceLibelle: 'x' } as any, u.comptable, 'COMPTABLE' as any, randomUUID()), (e: any) => e.getStatus() === 400);
-  await assert.rejects(finance.createManualMouvement({ type: 'ENTREE', montant: 10, categorie: 'PROVISION', caisseId: acc.main, source: 'AUTRE', sourceLibelle: 'x' } as any, u.comptable, 'COMPTABLE' as any, randomUUID()), (e: any) => e.getStatus() === 400);
+  await assert.rejects(finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'ENTREE', montant: 10, categorie: 'DEPOT', caisseId: acc.main, source: 'CONTRE_PASSATION', sourceLibelle: 'x' } as any, u.comptable, 'COMPTABLE' as any, randomUUID()), (e: any) => e.getStatus() === 400);
+  await assert.rejects(finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'ENTREE', montant: 10, categorie: 'PROVISION', caisseId: acc.main, source: 'AUTRE', sourceLibelle: 'x' } as any, u.comptable, 'COMPTABLE' as any, randomUUID()), (e: any) => e.getStatus() === 400);
   const key = randomUUID();
-  const dto = { type: 'ENTREE', montant: 10, categorie: 'DEPOT', caisseId: acc.main, source: 'AUTRE', sourceLibelle: 'x', date: '2026-11-20' } as any;
+  const dto = { moyenPaiement: 'VIREMENT', type: 'ENTREE', montant: 10, categorie: 'DEPOT', caisseId: acc.main, source: 'AUTRE', sourceLibelle: 'x', date: '2026-11-20' } as any;
   const [a, b] = await Promise.all([finance.createManualMouvement(dto, u.comptable, 'COMPTABLE' as any, key), finance.createManualMouvement(dto, u.comptable, 'COMPTABLE' as any, key)]);
   assert.equal(a.id, b.id);
 });

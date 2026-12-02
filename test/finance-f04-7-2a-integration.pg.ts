@@ -203,7 +203,7 @@ const TARGET_INCLUDE = {
   paiement: { select: { id: true } },
   provision: { select: { id: true } },
   fraisOuvertureDossier: { select: { id: true } },
-  recuEncaissement: { select: { id: true } },
+  recuEncaissement: { select: { id: true, type: true } },
   contrePassation: { select: { id: true } },
   annulationOrigine: { select: { id: true } },
 } satisfies Prisma.MouvementFinanceInclude;
@@ -446,7 +446,7 @@ test('Oracle (mêmes données) : ancienne lecture arborescente = lecture ciblée
         const p = await pay(await newInvoice(await newDossier()), 1180, poor);
         await finance.createManualMouvement(
           {
-            type: 'SORTIE',
+            moyenPaiement: 'VIREMENT', type: 'SORTIE',
             montant: 1000,
             categorie: 'ACHAT',
             caisseId: poor,

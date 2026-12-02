@@ -2,7 +2,8 @@ import { lockTreasuryAccounts, readTreasuryAccounts, serializeTreasuryAccount, t
 import { readMovementRelations } from '../../common/finance/dashboard-read';
 import { isUUID, validateSync } from 'class-validator';
 import { CreateDossierExpenseDto, DOSSIER_EXPENSE_CATEGORIES } from './dto/create-dossier-expense.dto';
-import { assertManualFinanceCategory } from './finance-categories';
+import { assertManualFinanceCategory, assertManualMovementRules } from './finance-categories';
+import { assertPaymentMethodAllowed } from '../../common/finance/payment-methods';
 import { assertSameRequest, idempotentId, normalizedText, requireIdempotencyKey, sameMoney, sameOptionalDate } from '../../common/finance/idempotency';
 import { ACCOUNT_PROOF_VERSION, accountRequest, assertSameAccountRequest, readAccountProof } from '../../common/finance/account-idempotency';
 import {
@@ -627,8 +628,8 @@ export class FinanceService {
     async listDossierExpenseAccounts(role: Role) {
         this.permissions.require(this.permissions.canCreateMouvement(role) && this.permissions.canViewCaisses(role), 'Enregistrement des dépenses non autorisé.');
         return this.prisma.caisse.findMany({
-            where: { active: true, devise: 'XOF' }, orderBy: { nom: 'asc' },
-            select: { id: true, nom: true },
+            where: { active: true, devise: 'XOF', type: TypeCaisse.ESPECES }, orderBy: { nom: 'asc' },
+            select: { id: true, nom: true, type: true },
         });
     }
 
@@ -637,16 +638,13 @@ export class FinanceService {
         if (!caisse) throw new NotFoundException('Compte sélectionné introuvable.');
         if (!caisse.active) throw new BadRequestException('Le compte sélectionné est inactif.');
         if (caisse.devise !== 'XOF') throw new BadRequestException('Le compte sélectionné est incompatible avec une dépense en XOF. Les devises historiques ne sont pas converties automatiquement.');
+        // DEV-11 — a dossier expense is paid in cash: physical cash accounts only (the method is then always ESPECES).
+        if (caisse.type !== TypeCaisse.ESPECES) throw new BadRequestException('Une dépense de dossier ne peut être payée que depuis une caisse espèces active en XOF.');
         return caisse;
     }
 
-    private dossierExpensePaymentMethod(caisse: { type: TypeCaisse; moyensOperation: MoyenOperationCompte[] }) {
-        const configured = caisse.moyensOperation.length ? caisse.moyensOperation : this.getDefaultMoyensOperation(caisse.type);
-        const methods = [...new Set(configured.flatMap(method =>
-            method === MoyenOperationCompte.CARTE ? [MoyenOperationCompte.PAIEMENT_CARTE] :
-            method === MoyenOperationCompte.MOBILE_MONEY ? [MoyenOperationCompte.ORANGE_MONEY, MoyenOperationCompte.WAVE, MoyenOperationCompte.MTN_MONEY, MoyenOperationCompte.MOOV_MONEY] : [method]))];
-        // The Prisma field is nullable: never invent a method when several are possible.
-        return methods.length === 1 ? methods[0] : undefined;
+    private dossierExpensePaymentMethod(_caisse: { type: TypeCaisse }) {
+        return MoyenOperationCompte.ESPECES;
     }
 
     private dossierExpenseTransaction<T>(work: (tx: Prisma.TransactionClient) => Promise<T>, idempotent = false) {
@@ -699,6 +697,7 @@ export class FinanceService {
     async createManualMouvement(dto: CreateMouvementDto, userId: string, role: Role, rawKey: unknown): Promise<CreatedMouvement> {
         this.permissions.require(this.permissions.canCreateMouvement(role), 'Vous n’avez pas les permissions nécessaires pour enregistrer un mouvement financier.');
         const id = idempotentId('manual-movement', requireIdempotencyKey(rawKey));
+        assertManualMovementRules(dto);
         return treasuryTransaction(this.prisma, async tx => {
             // FINANCE F04.7.2d — scalars first, then the relations sequentially (no concurrent relation loads).
             const stored = await tx.mouvementFinance.findUnique({ where: { id } });
@@ -882,15 +881,7 @@ export class FinanceService {
         }
 
         if (treasuryCurrency(caisse.devise) !== caisse.devise) throw new BadRequestException('Devise historique incompatible avec une nouvelle opération.');
-        if (dto.moyenPaiement) {
-            const configured = caisse.moyensOperation?.length ? caisse.moyensOperation : this.getDefaultMoyensOperation(caisse.type);
-            const allowed: MoyenOperationCompte[] = configured.flatMap(method => method === MoyenOperationCompte.CARTE
-                ? [MoyenOperationCompte.PAIEMENT_CARTE]
-                : method === MoyenOperationCompte.MOBILE_MONEY
-                  ? [MoyenOperationCompte.ORANGE_MONEY, MoyenOperationCompte.WAVE, MoyenOperationCompte.MTN_MONEY, MoyenOperationCompte.MOOV_MONEY]
-                  : [method]);
-            if (!allowed.includes(dto.moyenPaiement)) throw new BadRequestException('Ce moyen de paiement n’est pas autorisé pour ce compte.');
-        }
+        if (dto.moyenPaiement) assertPaymentMethodAllowed(caisse, dto.moyenPaiement);
         if (dto.type === 'SORTIE' && dto.dossierId && dto.categorie === CategorieFinance.AUTRE && !dto.description?.trim()) {
             throw new BadRequestException('Veuillez préciser la nature de cette autre dépense.');
         }

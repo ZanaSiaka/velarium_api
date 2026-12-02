@@ -163,12 +163,16 @@ test('Paiement de facture : toujours enregistré avec la catégorie PAIEMENT_FAC
     'paiement.create': ({ data }) => (written.payment = { id: 'pay-1', ...data }),
     'facture.update': ({ data }) => (written.status = data.statut),
     'facture.findUniqueOrThrow': () => invoice,
+    // DEV-05 — the receipt of the payment is issued in the same transaction.
+    'recuEncaissement.findMany': () => [],
+    'recuEncaissement.create': ({ data }) => (written.receipt = { id: 'rec-1', ...data }),
   });
   await new FacturesService(prisma, { log: (entry: unknown) => { logs.push(entry); return Promise.resolve(); } } as any)
     .addPaiement('fac-1', { montant: 500, caisseId: 'acc-a', moyenPaiement: 'VIREMENT' } as any, 'u1', '7b2e4c6a-8d0f-4a1b-9c3d-5e7f9a1b3c5d');
   assert.equal(written.movement.categorie, 'PAIEMENT_FACTURE');
   assert.equal(written.movement.source, 'PAIEMENT_FACTURE');
   assert.equal(written.payment.mouvementFinanceId, written.movement.id);
+  assert.deepEqual([written.receipt.type, written.receipt.mouvementFinanceId, String(written.receipt.montant)], ['PAIEMENT_FACTURE', written.movement.id, '500']);
   assert.equal(written.movement.id, 'invoice-payment-7b2e4c6a-8d0f-4a1b-9c3d-5e7f9a1b3c5d');
   assert.equal(written.status, 'PARTIELLEMENT_PAYEE');
   assert.equal(logs[0].action, 'PAIEMENT_ENREGISTRE');

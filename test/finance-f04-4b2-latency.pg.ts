@@ -115,7 +115,7 @@ after(async () => { await prisma.$disconnect(); });
 test('Mesure — allers-retours SQL de l’aperçu et de la confirmation (sans latence)', async () => {
   const { payments } = await paidInvoice(3);
   const preview = await measure(() => cancellations.preview('PAIEMENT', payments[0], comptable));
-  const manual: any = await finance.createManualMouvement({ type: 'ENTREE', montant: 10, categorie: 'DEPOT', caisseId: bank, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-20' } as any, comptable, 'COMPTABLE' as any, randomUUID());
+  const manual: any = await finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'ENTREE', montant: 10, categorie: 'DEPOT', caisseId: bank, source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-20' } as any, comptable, 'COMPTABLE' as any, randomUUID());
   const movementPreview = await measure(() => cancellations.preview('MOUVEMENT', manual.id, comptable));
   const confirm = await measure(() => cancellations.cancel({ cible: 'PAIEMENT', cibleId: payments[0], motif: MOTIF }, comptable, randomUUID()));
   console.log(`[F04.4b.2] aperçu PAIEMENT : ${preview.count} requêtes, ${preview.ms} ms`);
