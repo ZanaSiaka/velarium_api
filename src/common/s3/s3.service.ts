@@ -8,6 +8,9 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
+export const USER_CONTRACT_PREFIX = 'user-contracts/';
+const USER_CONTRACT_KEY = /^user-contracts\/v1\/[A-Za-z0-9]+\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.pdf$/;
+
 // Client S3-compatible générique : fonctionne avec AWS S3 (laisser
 // S3_ENDPOINT vide) ou tout fournisseur compatible (Cloudflare R2, MinIO...)
 // en renseignant S3_ENDPOINT.
@@ -15,6 +18,8 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 export class S3Service {
   private assertGenericKey(key: string) {
     if (key.startsWith('sanctions-private/')) throw new ForbiddenException('Pièce accessible uniquement par son module dédié.');
+    // DEV-09 — contrats utilisateurs : espace réservé, jamais signé par les circuits de documents ordinaires.
+    if (key.startsWith(USER_CONTRACT_PREFIX)) throw new ForbiddenException('Contrat accessible uniquement par son module dédié.');
   }
   private assertLegacyKey(key: string) {
     this.assertGenericKey(key);
@@ -101,6 +106,34 @@ export class S3Service {
       ResponseContentDisposition: disposition,
       ResponseCacheControl: 'private, no-store',
     }), { expiresIn: 300 });
+  }
+
+  // ---------------------------------------------------------------- DEV-09 : contrats utilisateurs (privés)
+  private contractKey(key: string) {
+    if (!USER_CONTRACT_KEY.test(key)) throw new ForbiddenException('Clé de contrat invalide.');
+    return key;
+  }
+
+  /** Upload serveur (le contenu a déjà été contrôlé) : objet privé, jamais écrasé. */
+  async putUserContract(key: string, body: Buffer) {
+    await this.client.send(new PutObjectCommand({
+      Bucket: this.bucket, Key: this.contractKey(key), Body: body, ContentType: 'application/pdf', IfNoneMatch: '*',
+      CacheControl: 'private, no-store',
+    }));
+  }
+
+  /** Lien signé temporaire (5 min) : lecture ou téléchargement d'un contrat PDF, jamais mis en cache. */
+  getUserContractReadUrl(key: string, filename: string, preview: boolean) {
+    const disposition = (preview ? 'inline' : 'attachment') + "; filename*=UTF-8''" + encodeURIComponent(filename).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16));
+    return getSignedUrl(this.client, new GetObjectCommand({
+      Bucket: this.bucket, Key: this.contractKey(key),
+      ResponseContentType: 'application/pdf', ResponseContentDisposition: disposition, ResponseCacheControl: 'private, no-store',
+    }), { expiresIn: 300 });
+  }
+
+  /** Compensation d'un envoi dont l'enregistrement a échoué (objet orphelin) : jamais un contrat enregistré. */
+  async discardUncommittedUserContract(key: string) {
+    await this.deleteStoredObject(this.contractKey(key));
   }
 
   async deleteObject(key: string) {

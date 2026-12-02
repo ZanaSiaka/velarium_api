@@ -197,6 +197,11 @@ model User {
 
   pieces PieceUtilisateur[] @relation("UserPieces")
 
+  // DEV-09 — contrats PDF importés (stockage privé dédié) : relations inverses virtuelles uniquement.
+  contratsDocuments ContratUtilisateurDocument[] @relation("ContratDocumentUtilisateur")
+
+  contratsDocumentsAjoutes ContratUtilisateurDocument[] @relation("ContratDocumentAuteur")
+
   mouvementsFinance MouvementFinance[]
 
   piecesJointesFinance PieceJointeFinance[] @relation("FinancePieceUploadedBy")
@@ -401,6 +406,37 @@ model ContratUtilisateur {
   pieces PieceUtilisateur[]
 
   @@index([userId])
+}
+
+/// DEV-09 — contrat PDF d'un utilisateur : fichier privé (R2, préfixe réservé), jamais un Document ordinaire.
+/// Ajout seulement : ni modification ni suppression (déclencheur SQL), la clé de stockage n'est jamais exposée.
+model ContratUtilisateurDocument {
+  id String @id @default(cuid())
+
+  userId String
+
+  user User @relation("ContratDocumentUtilisateur", fields: [userId], references: [id], onDelete: Restrict)
+
+  intitule String
+
+  nomFichier String
+
+  cleStockage String @unique
+
+  taille Int
+
+  typeMime String @default("application/pdf")
+
+  empreinteSha256 String
+
+  createdById String
+
+  createdBy User @relation("ContratDocumentAuteur", fields: [createdById], references: [id], onDelete: Restrict)
+
+  createdAt DateTime @default(now())
+
+  @@unique([userId, empreinteSha256])
+  @@index([userId, createdAt])
 }
 
 model PieceUtilisateur {
