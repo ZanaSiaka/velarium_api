@@ -50,6 +50,9 @@ import { readDossierFinance } from './dossier-finance-read';
 import { NotificationsService } from '../notifications/notifications.service';
 import { dedupeKeyOf } from '../notifications/notification.contracts';
 
+/** DEV-06 — shown to the user when the client of a dossier with a financial history is refused. */
+export const CLIENT_LOCK_MESSAGE = 'Le client ne peut plus être modifié : ce dossier a un historique financier (frais d’ouverture, facture, paiement, provision, reçu ou mouvement, même annulé). Les autres informations du dossier restent modifiables.';
+
 @Injectable()
 export class DossiersService {
   constructor(
@@ -215,7 +218,23 @@ export class DossiersService {
       },
     });
     if (!dossier) throw new NotFoundException('Dossier introuvable.');
-    return dossier;
+    // DEV-06 — read model for the form: the client can only be changed while the dossier has no financial history.
+    const clientModifiable = !await this.hasFinancialHistory(this.prisma, id);
+    return { ...dossier, clientModifiable, clientVerrouMotif: clientModifiable ? null : CLIENT_LOCK_MESSAGE };
+  }
+
+  /**
+   * DEV-06 — any financial trace of the dossier, cancelled or not: opening fee, invoice (payments hang on it),
+   * provision (imputations hang on it), cash movement (cancellations are counter-entries), receipt. One statement.
+   */
+  private async hasFinancialHistory(db: Prisma.TransactionClient | PrismaService, dossierId: string): Promise<boolean> {
+    const [row] = await db.$queryRaw<{ found: boolean }[]>`SELECT (
+      EXISTS (SELECT 1 FROM "FraisOuvertureDossier" WHERE "dossierId" = ${dossierId})
+      OR EXISTS (SELECT 1 FROM "Facture" WHERE "dossierId" = ${dossierId})
+      OR EXISTS (SELECT 1 FROM "Provision" WHERE "dossierId" = ${dossierId})
+      OR EXISTS (SELECT 1 FROM "MouvementFinance" WHERE "dossierId" = ${dossierId})
+      OR EXISTS (SELECT 1 FROM "RecuEncaissement" WHERE "dossierId" = ${dossierId})) AS "found"`;
+    return row?.found === true;
   }
 
   // ============================================================
@@ -1106,7 +1125,7 @@ export class DossiersService {
           const current = await tx.dossier.findUniqueOrThrow({
             where: { id },
             select: {
-              statut: true, dateCloture: true, archive: true, kycSoupcon: true, declarationSoupcon: true,
+              clientId: true, statut: true, dateCloture: true, archive: true, kycSoupcon: true, declarationSoupcon: true,
               avocatResponsableId: true, collaborateurs: { select: { userId: true } },
             },
           });
@@ -1122,6 +1141,11 @@ export class DossiersService {
           }
           if (dto.clientId !== undefined && !await tx.client.findUnique({ where: { id: dto.clientId }, select: { id: true } })) {
             throw new NotFoundException('Client introuvable.');
+          }
+          // DEV-06 — checked in THIS Serializable transaction (a concurrent invoice / provision / movement either
+          // commits before and is seen here, or conflicts and is retried). Re-sending the same client is not a change.
+          if (dto.clientId !== undefined && dto.clientId !== current.clientId && await this.hasFinancialHistory(tx, id)) {
+            throw new ConflictException({ code: 'CLIENT_VERROUILLE', message: CLIENT_LOCK_MESSAGE });
           }
 
           if (dto.avocatResponsableId !== undefined) {
