@@ -17,7 +17,7 @@ export const RESERVED_FINANCE_CATEGORIES: readonly CategorieFinance[] =
   ]);
 
 export const RESERVED_FINANCE_CATEGORY_MESSAGE =
-  'Cette catégorie est réservée aux opérations générées par Velarium (honoraires facturés, paiements de facture, provisions, frais d’ouverture). Utilisez le module Honoraires ou la création de dossier, ou choisissez une autre catégorie.';
+  'Cette catégorie est réservée aux opérations générées automatiquement par l’application (honoraires facturés, paiements de facture, provisions, frais d’ouverture). Utilisez le module Honoraires ou la création de dossier, ou choisissez une autre catégorie.';
 
 export function isReservedFinanceCategory(category: unknown): boolean {
   return RESERVED_FINANCE_CATEGORIES.some((reserved) => reserved === category);

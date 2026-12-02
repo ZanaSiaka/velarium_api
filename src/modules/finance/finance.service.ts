@@ -820,7 +820,7 @@ export class FinanceService {
                 )
             ) {
                 throw new BadRequestException(
-                    'Cette source est générée automatiquement par Velarium et ne peut pas être utilisée pour un mouvement manuel.',
+                    'Cette source est générée automatiquement par l’application et ne peut pas être utilisée pour un mouvement manuel.',
                 );
             }
 

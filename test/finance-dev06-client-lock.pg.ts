@@ -46,7 +46,7 @@ const withRetry = async <T>(run: () => Promise<T>): Promise<T> => {
 };
 async function refused(id: string, target = clientB) {
   const before = await prisma.dossier.findUniqueOrThrow({ where: { id } });
-  await assert.rejects(change(id, target, { natureAffaire: 'Ne doit pas changer' }), (e: any) => e instanceof ConflictException && code(e) === 'CLIENT_VERROUILLE' && e.getResponse().message === CLIENT_LOCK_MESSAGE);
+  await assert.rejects(change(id, target, { natureAffaire: 'Ne doit pas changer' }), (e: any) => e instanceof ConflictException && code(e) === 'CLIENT_VERROUILLE' && (e.getResponse() as { message: string }).message === CLIENT_LOCK_MESSAGE);
   const after = await prisma.dossier.findUniqueOrThrow({ where: { id } });
   assert.deepEqual([after.clientId, after.natureAffaire, after.updatedAt.getTime()], [before.clientId, before.natureAffaire, before.updatedAt.getTime()], 'nothing written');
   assert.deepEqual([(await dossiers.findOne(id)).clientModifiable, (await dossiers.findOne(id)).clientVerrouMotif], [false, CLIENT_LOCK_MESSAGE]);

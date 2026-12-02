@@ -130,7 +130,7 @@ export class GoogleCalendarService {
         }
         if (!refreshToken) {
             throw new BadRequestException(
-                'Google did not provide a reusable refresh token. Revoke Velarium access in Google and try again.',
+                'Google n’a pas fourni d’autorisation réutilisable. Retirez l’accès de l’application dans votre compte Google, puis réessayez.',
             );
         }
 
@@ -646,7 +646,7 @@ export class GoogleCalendarService {
         });
         if (!user || !user.active) {
             throw new NotFoundException(
-                'Utilisateur Velarium introuvable ou inactif.',
+                'Utilisateur introuvable ou inactif.',
             );
         }
     }
