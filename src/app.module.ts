@@ -4,6 +4,7 @@ import { APP_GUARD } from '@nestjs/core';
 
 import { RecusModule } from './modules/recus/recus.module';
 import { TasksModule } from './modules/tasks/tasks.module';
+import { NotificationsModule } from './modules/notifications/notifications.module';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { PrismaModule } from './prisma/prisma.module';
@@ -42,6 +43,7 @@ import { GoogleCalendarModule } from './modules/google-calendar/google-calendar.
     ActivityLogModule,
     DashboardModule,
     TasksModule,
+    NotificationsModule,
     RecusModule,
     PaiementsModule,
     FinanceModule,

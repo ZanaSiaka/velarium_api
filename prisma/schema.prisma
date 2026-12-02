@@ -188,6 +188,11 @@ model User {
 
   tachesCreees Tache[] @relation("TachesCreees")
 
+  // DEV-02 — relations inverses virtuelles uniquement : aucune colonne ajoutée à "User".
+  notificationsRecues Notification[] @relation("NotificationsRecues")
+
+  notificationsEmises Notification[] @relation("NotificationsEmises")
+
   contrats ContratUtilisateur[] @relation("UserContrats")
 
   pieces PieceUtilisateur[] @relation("UserPieces")
@@ -1209,6 +1214,10 @@ model Tache {
 
   assigneAId String
 
+  // DEV-02 — numéro d'assignation : +1 à chaque changement d'assigné (1 à la création). Il identifie
+  // l'événement d'assignation (clé de déduplication de la notification) ; 0 = tâche antérieure à DEV-02.
+  assignationVersion Int @default(0)
+
   dossierId String?
 
   createdAt DateTime @default(now())
@@ -1559,6 +1568,22 @@ enum DocumentVisibilite {
   VISIBLE_CLIENT
 }
 
+// DEV-02 — mécanisme de notifications réutilisable : un type par événement métier (DEV-03 en ajoutera).
+enum TypeNotification {
+  TACHE_ASSIGNEE
+}
+
+// DEV-02 — état de l'envoi e-mail d'une notification (AUCUN : notification interne seule).
+enum EmailNotificationStatut {
+  AUCUN
+
+  EN_ATTENTE
+
+  ENVOYE
+
+  ECHEC
+}
+
 enum TacheStatut {
   A_FAIRE
 
@@ -1752,4 +1777,66 @@ enum TypeRecuEncaissement {
   FRAIS_OUVERTURE_DOSSIER
 
   PROVISION
+}
+
+/**
+ * DEV-02 — notification interne PERSISTANTE (cloche du header) + suivi de l'e-mail associé (outbox).
+ * Écrite dans la MÊME transaction que l'opération métier : rien n'existe si l'opération échoue.
+ * Confidentialité : un utilisateur ne lit que ses propres lignes (destinataireId). L'e-mail ne porte
+ * jamais de détail de dossier : il est rendu à l'envoi depuis emailVariables (liste blanche de champs).
+ * Déduplication : dedupeKey unique (un événement = une notification). Réutilisable : DEV-03 ajoute des
+ * valeurs à TypeNotification et un gabarit d'e-mail, sans changer ce modèle.
+ */
+model Notification {
+  id String @id @default(cuid())
+
+  destinataireId String
+
+  destinataire User @relation("NotificationsRecues", fields: [destinataireId], references: [id], onDelete: Cascade)
+
+  auteurId String?
+
+  auteur User? @relation("NotificationsEmises", fields: [auteurId], references: [id], onDelete: SetNull)
+
+  type TypeNotification
+
+  titre String @db.VarChar(200)
+
+  message String @db.VarChar(500)
+
+  /// Chemin relatif de l'application (commence par "/"), jamais une URL absolue.
+  lien String? @db.VarChar(300)
+
+  entiteType String? @db.VarChar(50)
+
+  entiteId String? @db.VarChar(100)
+
+  dedupeKey String @unique @db.VarChar(200)
+
+  luLe DateTime?
+
+  createdAt DateTime @default(now())
+
+  emailStatut EmailNotificationStatut @default(AUCUN)
+
+  /// Données non confidentielles du gabarit d'e-mail (null = pas d'e-mail).
+  emailVariables Json?
+
+  emailTentatives Int @default(0)
+
+  emailProchaineTentativeLe DateTime?
+
+  /// Bail de traitement : un seul processus envoie à la fois (reprise après expiration).
+  emailVerrouJusqu DateTime?
+
+  emailEnvoyeLe DateTime?
+
+  emailMessageId String? @db.VarChar(300)
+
+  /// Code d'erreur technique du dernier échec (jamais le corps de la réponse du fournisseur).
+  emailDernierCode String? @db.VarChar(60)
+
+  @@index([destinataireId, luLe, createdAt])
+  @@index([destinataireId, createdAt])
+  @@index([emailStatut, emailProchaineTentativeLe])
 }

@@ -3,16 +3,54 @@ import {
     ForbiddenException,
     Injectable,
     NotFoundException,
+    Optional,
 } from '@nestjs/common';
 
+import { Prisma } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { dedupeKeyOf } from '../notifications/notification.contracts';
 import { CreateTaskDto } from './dto/create-task.dto';
 
 @Injectable()
 export class TasksService {
     constructor(
         private readonly prisma: PrismaService,
+        // DEV-02 — optional so that existing direct constructions keep working (no notification then).
+        @Optional() private readonly notifications?: NotificationsService,
     ) { }
+
+    /**
+     * DEV-02 — notification of a NEW assignee, written INSIDE the business transaction (nothing exists if
+     * the operation fails). Never for a self-assignment; one event = one dedupe key
+     * (task + assignment number), so a replay or a concurrent identical request cannot duplicate it.
+     * Returns the notification id (to be e-mailed after the commit), or null.
+     */
+    private async notifyAssignee(
+        tx: Prisma.TransactionClient,
+        task: { id: string; titre: string; priorite: string; dateEcheance: Date | null; assigneAId: string; assignationVersion: number },
+        actor: { id: string; name: string },
+        reassignation: boolean,
+    ): Promise<string | null> {
+        if (!this.notifications || task.assigneAId === actor.id) return null;
+        const { id } = await this.notifications.createInTransaction(tx, {
+            destinataireId: task.assigneAId,
+            auteurId: actor.id,
+            type: 'TACHE_ASSIGNEE',
+            titre: reassignation ? 'Tâche réassignée' : 'Nouvelle tâche assignée',
+            message: `${actor.name} vous a ${reassignation ? 'réassigné' : 'assigné'} la tâche « ${task.titre} ».`,
+            lien: `/tasks?tache=${encodeURIComponent(task.id)}`,
+            entiteType: 'Tache',
+            entiteId: task.id,
+            dedupeKey: dedupeKeyOf('TACHE_ASSIGNEE', task.id, task.assignationVersion),
+            // E-mail: whitelisted, non-confidential values only (no title, no dossier, no client).
+            email: { variables: {
+                assigneurNom: actor.name, priorite: task.priorite,
+                dateEcheance: task.dateEcheance ? task.dateEcheance.toISOString() : null, reassignation,
+            } },
+        });
+        return id;
+    }
 
     /**
      * Créer une tâche
@@ -84,7 +122,9 @@ export class TasksService {
             }
         }
 
-        return this.prisma.tache.create({
+        // DEV-02 — task and notification are created in ONE transaction; the e-mail leaves after the commit.
+        const { task, notificationId } = await this.prisma.$transaction(async (tx) => {
+        const created = await tx.tache.create({
             data: {
                 titre: dto.titre,
 
@@ -103,6 +143,9 @@ export class TasksService {
                 createurId,
 
                 assigneAId: dto.assigneAId,
+
+                // DEV-02 — assignment number 1: identifies the creation event (notification dedupe key).
+                assignationVersion: 1,
 
                 dossierId:
                     dto.dossierId ?? undefined,
@@ -133,6 +176,11 @@ export class TasksService {
                 },
             },
         });
+        const notificationId = await this.notifyAssignee(tx, created, { id: createurId, name: createur.name }, false);
+        return { task: created, notificationId };
+        });
+        this.notifications?.scheduleEmail([notificationId]);
+        return task;
     }
 
     /**
@@ -344,12 +392,27 @@ export class TasksService {
             }
         }
 
-        return this.prisma.tache.update({
+        // DEV-02 — the row is LOCKED, then the change of assignee is decided on its CURRENT state: two
+        // concurrent requests assigning the same person produce ONE assignment event, hence ONE notification.
+        const actor = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true, name: true } });
+        const { task, notificationId } = await this.prisma.$transaction(async (tx) => {
+        const [current] = await tx.$queryRaw<{ assigneAId: string }[]>`SELECT "assigneAId" FROM "Tache" WHERE "id" = ${id} FOR UPDATE`;
+        if (!current) {
+            throw new NotFoundException(
+                'Tâche introuvable.',
+            );
+        }
+        const assigneeChanged = dto.assigneAId !== undefined && dto.assigneAId !== current.assigneAId;
+        const updated = await tx.tache.update({
             where: {
                 id,
             },
 
             data: {
+                ...(assigneeChanged && {
+                    assignationVersion: { increment: 1 },
+                }),
+
                 ...(dto.titre !== undefined && {
                     titre: dto.titre,
                 }),
@@ -408,6 +471,14 @@ export class TasksService {
                 },
             },
         });
+        // Only a NEW assignee is notified (never the previous one, never a self-assignment).
+        const notificationId = assigneeChanged && actor
+            ? await this.notifyAssignee(tx, updated, actor, true)
+            : null;
+        return { task: updated, notificationId };
+        });
+        this.notifications?.scheduleEmail([notificationId]);
+        return task;
     }
 
     /**
