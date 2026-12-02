@@ -149,9 +149,12 @@ export class FinanceController {
         user:
             CurrentUserPayload,
     ) {
+        // DEV-12 — the account sheet carries the first page of movements (10); the rest comes from GET /finance/mouvements?caisseId=.
         return this.financeService.findCaisse(
             id,
             user.role,
+            undefined,
+            { movementsLimit: 10 },
         );
     }
 
@@ -249,6 +252,12 @@ export class FinanceController {
 
         @Query('categorie') categorie?: string,
         @Query('avecTotaux', new DefaultValuePipe(false), ParseBoolPipe) avecTotaux?: boolean,
+        // DEV-12 — search, status and keyset pagination (10 by default).
+        @Query('q') q?: string,
+        @Query('statut') statut?: string,
+        @Query('ordre') ordre?: string,
+        @Query('limit') limit?: string,
+        @Query('cursor') cursor?: string,
     ) {
         return this.financeService.findMouvements(
             user.role,
@@ -260,6 +269,10 @@ export class FinanceController {
                 dateFin,
                 categorie,
                 avecTotaux,
+                q,
+                ordre: ordre as 'asc' | 'desc' | undefined,
+                statut: statut as 'EN_VIGUEUR' | 'ANNULE' | 'CONTRE_PASSATION' | undefined,
+                page: { limit, cursor },
             },
         );
     }

@@ -1,18 +1,17 @@
-import { Type } from 'class-transformer';
-import { IsInt, IsOptional, IsString, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 
+// DEV-12 — keyset pagination (limit 10 by default, cursor returned by the previous page). `limit` and `cursor`
+// are validated by parsePageQuery (common/pagination/keyset.ts).
 export class DossierHistoryQueryDto {
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  @Max(500)
-  page = 1;
+  @IsOptional()
+  @IsString()
+  @MaxLength(10)
+  limit?: string;
 
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  @Max(100)
-  limit = 20;
+  @IsOptional()
+  @IsString()
+  @MaxLength(400)
+  cursor?: string;
 }
 
 export class ActivityLogQueryDto {
@@ -27,4 +26,14 @@ export class ActivityLogQueryDto {
   @MinLength(1)
   @MaxLength(200)
   userId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(10)
+  limit?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(400)
+  cursor?: string;
 }

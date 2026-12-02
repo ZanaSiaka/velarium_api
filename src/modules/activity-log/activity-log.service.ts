@@ -4,6 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { Prisma, Role } from '../../../generated/prisma/client';
 import { DossierHistoryQueryDto } from './dto/dossier-history-query.dto';
 import { FinancePermissionService } from '../finance/finance-permission.service';
+import { afterCursorDesc, parsePageQuery, toPage } from '../../common/pagination/keyset';
 
 const DOSSIER_HISTORY_LABELS: Record<string, string> = {
   DOSSIER_CREE: 'Dossier créé',
@@ -55,16 +56,16 @@ export class ActivityLogService {
 
   async findDossierHistory(dossierId: string, userId: string, query: DossierHistoryQueryDto) {
     await this.assertDossierHistoryAccess(userId);
-    const { page, limit } = query;
+    const { limit, cursor } = parsePageQuery(query);
     const rows = await this.prisma.activityLog.findMany({
       where: {
         dossierId,
         entityType: 'Dossier',
         entityId: dossierId,
         action: { in: Object.keys(DOSSIER_HISTORY_LABELS) },
+        ...afterCursorDesc('createdAt', cursor),
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      skip: (page - 1) * limit,
       take: limit + 1,
       select: {
         id: true,
@@ -73,21 +74,21 @@ export class ActivityLogService {
         user: { select: { id: true, name: true } },
       },
     });
+    const page = toPage(rows, limit, row => ({ at: row.createdAt, id: row.id }));
     return {
-      items: rows.slice(0, limit).map(row => ({
+      items: page.items.map(row => ({
         id: row.id,
         action: row.action,
         label: DOSSIER_HISTORY_LABELS[row.action],
         createdAt: row.createdAt,
         author: row.user,
       })),
-      page,
-      limit,
-      hasMore: rows.length > limit,
+      pagination: page.pagination,
     };
   }
 
-  async findAll(userId: string, filters: { dossierId?: string; userId?: string } = {}) {
+  async findAll(userId: string, filters: { dossierId?: string; userId?: string; limit?: string; cursor?: string } = {}) {
+    const { limit, cursor } = parsePageQuery(filters);
     const user = await this.viewer(userId);
     const canViewDossierHistory = user.role === Role.AVOCAT;
     if (filters.dossierId !== undefined && !canViewDossierHistory) {
@@ -124,10 +125,10 @@ export class ActivityLogService {
       where: {
         dossierId: filters.dossierId,
         userId: filters.userId,
-        AND: restrictions,
+        AND: [...restrictions, afterCursorDesc('createdAt', cursor)],
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      take: 50,
+      take: limit + 1,
       select: {
         id: true, action: true, entityType: true, entityId: true,
         dossierId: true, createdAt: true,
@@ -136,6 +137,7 @@ export class ActivityLogService {
       },
     });
     // Keep the legacy response shape without returning raw metadata or full Dossier objects.
-    return rows.map(row => ({ ...row, metadata: null }));
+    const page = toPage(rows, limit, row => ({ at: row.createdAt, id: row.id }));
+    return { items: page.items.map(row => ({ ...row, metadata: null })), pagination: page.pagination };
   }
 }

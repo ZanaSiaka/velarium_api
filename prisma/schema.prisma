@@ -1235,6 +1235,11 @@ model ActivityLog {
   dossier Dossier? @relation(fields: [dossierId], references: [id])
 
   user User @relation(fields: [userId], references: [id])
+
+  // DEV-12 — keyset pagination (createdAt DESC, id DESC) of the journals: global, per dossier, per user.
+  @@index([createdAt(sort: Desc), id(sort: Desc)])
+  @@index([dossierId, createdAt(sort: Desc), id(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc), id(sort: Desc)])
 }
 
 model Tache {
@@ -1388,6 +1393,8 @@ model MouvementFinance {
   @@index([type])
   @@index([categorie])
   @@index([source])
+  // DEV-12 — keyset pagination of the movement history (date DESC, id DESC).
+  @@index([date(sort: Desc), id(sort: Desc)])
   @@index([sourceReference])
   @@index([date])
   @@index([dossierId])

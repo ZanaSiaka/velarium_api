@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import { decodeCursor, encodeCursor } from '../pagination/keyset';
 import { isCancelledCash, paymentCancellation } from './billing';
 import { exactMoney } from './financial-read';
 import type { ImputationHistoryRecord } from './imputation-history';
@@ -41,8 +42,8 @@ export type LedgerOperation = {
 export const DEFAULT_LEDGER_PAGE_SIZE = 10;
 export const MAX_LEDGER_PAGE_SIZE = 50;
 
-export type LedgerQuery = { dossierId?: string; du?: string; au?: string; type?: string; limit?: string | number; offset?: string | number };
-export type ParsedLedgerQuery = { dossierId: string | null; from: Date | null; to: Date | null; type: LedgerOperationType | null; limit: number; offset: number };
+export type LedgerQuery = { dossierId?: string; du?: string; au?: string; type?: string; limit?: string | number; cursor?: string };
+export type ParsedLedgerQuery = { dossierId: string | null; from: Date | null; to: Date | null; type: LedgerOperationType | null; limit: number; cursor: { at: Date; id: string } | null };
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -70,7 +71,8 @@ export function parseLedgerQuery(query: LedgerQuery = {}): ParsedLedgerQuery {
   return {
     dossierId: query.dossierId?.trim() || null, from, to, type: type as LedgerOperationType | null,
     limit: integer(query.limit, DEFAULT_LEDGER_PAGE_SIZE, 1, MAX_LEDGER_PAGE_SIZE, 'Taille de page'),
-    offset: integer(query.offset, 0, 0, 1_000_000, 'Décalage'),
+    // DEV-12 — keyset cursor (date, id) instead of an offset: a new operation between two pages can neither repeat nor skip a row.
+    cursor: query.cursor ? decodeCursor(query.cursor) : null,
   };
 }
 
@@ -191,9 +193,15 @@ export function pageLedger(rows: readonly LedgerOperation[], query: ParsedLedger
     (!query.type || row.type === query.type)
     && (!query.from || row.date.getTime() >= query.from.getTime())
     && (!query.to || row.date.getTime() <= query.to.getTime()));
-  const operations = kept.slice(query.offset, query.offset + query.limit);
+  // Rows are ordered by (date DESC, id ASC); the cursor is the last row of the previous page.
+  const after = query.cursor
+    ? kept.filter((row) => row.date.getTime() < query.cursor!.at.getTime() || (row.date.getTime() === query.cursor!.at.getTime() && row.id > query.cursor!.id))
+    : kept;
+  const operations = after.slice(0, query.limit);
+  const hasMore = after.length > operations.length;
+  const last = operations.at(-1);
   return {
     operations,
-    pagination: { total: kept.length, limit: query.limit, offset: query.offset, hasMore: query.offset + operations.length < kept.length },
+    pagination: { total: kept.length, limit: query.limit, hasMore, nextCursor: hasMore && last ? encodeCursor(last.date, last.id) : null },
   };
 }

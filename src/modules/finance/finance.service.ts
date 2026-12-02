@@ -1,5 +1,6 @@
 import { lockTreasuryAccounts, readTreasuryAccounts, serializeTreasuryAccount, treasuryAmount, treasuryCurrency, treasuryTransaction } from '../../common/finance/treasury';
 import { readMovementRelations } from '../../common/finance/dashboard-read';
+import { afterCursor, afterCursorDesc, encodeCursor, parsePageQuery, toPage, type PageQuery } from '../../common/pagination/keyset';
 import { isUUID, validateSync } from 'class-validator';
 import { CreateDossierExpenseDto, DOSSIER_EXPENSE_CATEGORIES } from './dto/create-dossier-expense.dto';
 import { assertManualFinanceCategory, assertManualMovementRules } from './finance-categories';
@@ -135,6 +136,35 @@ async function readCreatedMovementRelations(
         dossier,
     };
 }
+/** Status of a movement, as shown on screen: counter-entry, cancelled original, or in force. */
+export function movementStatusWhere(status: 'EN_VIGUEUR' | 'ANNULE' | 'CONTRE_PASSATION'): Prisma.MouvementFinanceWhereInput {
+    const counterEntry: Prisma.MouvementFinanceWhereInput = { OR: [{ source: SourceMouvementFinance.CONTRE_PASSATION }, { contrePasseMouvementId: { not: null } }] };
+    if (status === 'CONTRE_PASSATION') return counterEntry;
+    const cancelled: Prisma.MouvementFinanceWhereInput = { OR: [{ annulationOrigine: { isNot: null } }, { contrePassation: { isNot: null } }] };
+    return status === 'ANNULE' ? { AND: [{ NOT: counterEntry }, cancelled] } : { AND: [{ NOT: counterEntry }, { NOT: cancelled }] };
+}
+
+/**
+ * Search over the movement label, references, dossier, accounts, author and category. Case-insensitive; the query is
+ * also tried without accents (PostgreSQL compares accents as written, no extension is required).
+ */
+export function movementSearchWhere(raw: string): Prisma.MouvementFinanceWhereInput {
+    const text = raw.trim().slice(0, 100);
+    const plain = text.normalize('NFD').replace(/\p{Diacritic}/gu, '');
+    const terms = [...new Set([text, plain])].filter(Boolean);
+    const normalized = plain.toLowerCase();
+    const categories = Object.values(CategorieFinance).filter(value => value.replace(/_/g, ' ').toLowerCase().includes(normalized));
+    const contains = (value: string) => ({ contains: value, mode: 'insensitive' as const });
+    return { OR: [
+        ...terms.flatMap(term => [
+            { description: contains(term) }, { reference: contains(term) }, { sourceReference: contains(term) },
+            { dossier: { is: { reference: contains(term) } } }, { caisse: { is: { nom: contains(term) } } },
+            { caisseDestination: { is: { nom: contains(term) } } }, { user: { is: { name: contains(term) } } },
+        ]),
+        ...(categories.length ? [{ categorie: { in: categories } }] : []),
+    ] };
+}
+
 @Injectable()
 export class FinanceService {
 
@@ -221,7 +251,7 @@ export class FinanceService {
         return this.prisma.$transaction(async tx => (await readTreasuryAccounts(tx)).map(serializeTreasuryAccount), { isolationLevel: 'RepeatableRead' });
     }
 
-    async findCaisse(id: string, role: Role, db: Prisma.TransactionClient | PrismaService = this.prisma) {
+    async findCaisse(id: string, role: Role, db: Prisma.TransactionClient | PrismaService = this.prisma, options?: { movementsLimit?: number }) {
         this.permissions.require(this.permissions.canViewCaisses(role), 'Consultation des comptes non autorisée.');
         const read = async (client: Prisma.TransactionClient) => {
             const account = (await readTreasuryAccounts(client, [id]))[0];
@@ -242,10 +272,9 @@ export class FinanceService {
                     ],
                 },
 
-                orderBy: {
-                    date:
-                        'desc',
-                },
+                orderBy: [{ date: 'desc' }, { id: 'desc' }],
+                // DEV-12 — the account sheet shows the first page only (the rest is read through GET /finance/mouvements).
+                ...(options?.movementsLimit ? { take: options.movementsLimit + 1 } : {}),
 
                 include: {
                     user: {
@@ -303,9 +332,24 @@ export class FinanceService {
             });
 
 
-            return { ...serializeTreasuryAccount(account), mouvements: mouvements.map(row => ({
+            // DEV-12 — the figures of the sheet come from PostgreSQL over ALL the movements of the account, not from the page.
+            const ofAccount: Prisma.MouvementFinanceWhereInput = { OR: [{ caisseId: id }, { caisseDestinationId: id }] };
+            const mouvementsCounts = options?.movementsLimit ? {
+                ALL: await client.mouvementFinance.count({ where: ofAccount }),
+                ENTREE: await client.mouvementFinance.count({ where: { AND: [ofAccount, { type: 'ENTREE' }] } }),
+                SORTIE: await client.mouvementFinance.count({ where: { AND: [ofAccount, { type: 'SORTIE' }] } }),
+                TRANSFERT: await client.mouvementFinance.count({ where: { AND: [ofAccount, { type: 'TRANSFERT' }] } }),
+                transfertsEmis: await client.mouvementFinance.count({ where: { type: 'TRANSFERT', caisseId: id } }),
+                transfertsRecus: await client.mouvementFinance.count({ where: { type: 'TRANSFERT', caisseDestinationId: id } }),
+            } : undefined;
+            const shown = options?.movementsLimit ? mouvements.slice(0, options.movementsLimit) : mouvements;
+            const last = shown.at(-1);
+            const more = !!options?.movementsLimit && mouvements.length > options.movementsLimit;
+            return { ...serializeTreasuryAccount(account), mouvements: shown.map(row => ({
                 ...withMovementInvoice(row), montant: row.montant.toNumber(), montantExact: row.montant.toFixed(2),
-            })) };
+            })),
+            ...(mouvementsCounts ? { mouvementsCounts } : {}),
+            ...(options?.movementsLimit ? { mouvementsPagination: { limit: options.movementsLimit, hasMore: more, nextCursor: more && last ? encodeCursor(last.date, last.id) : null } } : {}) };
         };
         return db === this.prisma ? this.prisma.$transaction(read, { isolationLevel: 'RepeatableRead' }) : read(db);
     }
@@ -423,6 +467,13 @@ export class FinanceService {
             dateFin?: string;
             categorie?: string;
             avecTotaux?: boolean;
+            /** DEV-12 — server-side search and status (same meaning as the former on-screen filters). */
+            q?: string;
+            statut?: 'EN_VIGUEUR' | 'ANNULE' | 'CONTRE_PASSATION';
+            /** DEV-12 — chronological order of the page (most recent first by default). */
+            ordre?: 'asc' | 'desc';
+            /** DEV-12 — keyset pagination: ONE PostgreSQL page, counts and totals aggregated by the database. */
+            page?: PageQuery;
         },
     ) {
         this.permissions.require(
@@ -432,6 +483,8 @@ export class FinanceService {
             'Vous n’avez pas les permissions nécessaires pour consulter les mouvements financiers.',
         );
 
+        if (options?.statut !== undefined && !['EN_VIGUEUR', 'ANNULE', 'CONTRE_PASSATION'].includes(options.statut)) throw new BadRequestException('Statut de mouvement invalide.');
+        if (options?.q !== undefined && (typeof options.q !== 'string' || options.q.length > 100)) throw new BadRequestException('Recherche invalide.');
         const where: Prisma.MouvementFinanceWhereInput = {};
         // UI-02.2.1: the dossier expense projection is not the general movement history.
         // Keep cancelled business expenses, but never classify a payment/provision reversal as an expense.
@@ -531,14 +584,20 @@ export class FinanceService {
             }
         }
 
+                if (options?.ordre !== undefined && options.ordre !== 'asc' && options.ordre !== 'desc') throw new BadRequestException('Ordre de tri invalide.');
+        const direction = options?.ordre ?? 'desc';
+        const pageRequest = options?.page ? parsePageQuery(options.page) : null;
+        const filters: Prisma.MouvementFinanceWhereInput[] = [];
+        if (options?.q?.trim()) filters.push(movementSearchWhere(options.q));
+        if (options?.statut) filters.push(movementStatusWhere(options.statut));
+        const baseWhere: Prisma.MouvementFinanceWhereInput = filters.length ? { AND: [where, ...filters] } : where;
+        const pageWhere: Prisma.MouvementFinanceWhereInput = pageRequest ? { AND: [baseWhere, afterCursor('date', pageRequest.cursor, direction)] } : baseWhere;
+
         const mouvements =
             await this.prisma.mouvementFinance.findMany({
-                where,
-
-                orderBy: {
-                    date:
-                        'desc',
-                },
+                where: pageWhere,
+                orderBy: [{ date: direction }, { id: direction }],
+                ...(pageRequest ? { take: pageRequest.limit + 1 } : {}),
 
                 include: {
                     caisse: {
@@ -597,6 +656,13 @@ export class FinanceService {
                 },
             });
 
+        if (pageRequest) {
+            const page = toPage(mouvements, pageRequest.limit, row => ({ at: row.date, id: row.id }));
+            const items = page.items.map(mouvement => ({
+                ...withMovementInvoice(mouvement), montant: Number(mouvement.montant), montantExact: mouvement.montant.toFixed(2),
+            }));
+            return { items, pagination: page.pagination, ...(await this.movementPageAggregates(baseWhere, where, dossierExpenses, options?.avecTotaux === true)) };
+        }
         const items = mouvements.map(mouvement => ({
             ...withMovementInvoice(mouvement), montant: Number(mouvement.montant), montantExact: mouvement.montant.toFixed(2),
         }));
@@ -619,6 +685,35 @@ export class FinanceService {
         }
         return { items, totauxParDevise: [...totals].map(([devise, montant]) => ({ devise, montant: montant.toFixed(2) })), sansDevise };
 
+    }
+
+    /**
+     * DEV-12 — figures of a movement page, computed by PostgreSQL over the WHOLE filtered scope (never from the
+     * page): number of operations by type and status, and (dossier expenses) the totals per currency of the ACTIVE
+     * operations (a cancelled original and its counter-entry are both excluded, as before).
+     */
+    private async movementPageAggregates(filtered: Prisma.MouvementFinanceWhereInput, unfiltered: Prisma.MouvementFinanceWhereInput, dossierExpenses: boolean, withTotals: boolean) {
+        const count = (where: Prisma.MouvementFinanceWhereInput) => this.prisma.mouvementFinance.count({ where });
+        const scope = (extra: Prisma.MouvementFinanceWhereInput): Prisma.MouvementFinanceWhereInput => ({ AND: [filtered, extra] });
+        const [total, entrees, sorties, transferts, annules, contrePassations, totalAll] = await Promise.all([
+            count(filtered), count(scope({ type: 'ENTREE' })), count(scope({ type: 'SORTIE' })), count(scope({ type: 'TRANSFERT' })),
+            count(scope(movementStatusWhere('ANNULE'))), count(scope(movementStatusWhere('CONTRE_PASSATION'))), count(unfiltered),
+        ]);
+        const counts = { total, ENTREE: entrees, SORTIE: sorties, TRANSFERT: transferts, annules, contrePassations, totalSansRecherche: totalAll };
+        if (!withTotals) return { counts };
+        const grouped = await this.prisma.mouvementFinance.groupBy({ by: ['caisseId'], where: scope({ NOT: movementStatusWhere('CONTRE_PASSATION'), contrePassation: null }), _sum: { montant: true } });
+        const cancelledAccounts = dossierExpenses ? await this.prisma.mouvementFinance.groupBy({ by: ['caisseId'], where: scope({ OR: [movementStatusWhere('CONTRE_PASSATION'), { contrePassation: { isNot: null } }] }) }) : [];
+        const accounts = new Map((await this.prisma.caisse.findMany({ where: { id: { in: [...new Set([...grouped.map(row => row.caisseId), ...cancelledAccounts.map(row => row.caisseId)])] } }, select: { id: true, devise: true } })).map(row => [row.id, row.devise?.trim() || null]));
+        const totals = new Map<string, Prisma.Decimal>();
+        let sansDevise = 0;
+        for (const row of grouped) {
+            const currency = accounts.get(row.caisseId);
+            if (!currency) { sansDevise += 1; continue; }
+            totals.set(currency, (totals.get(currency) ?? new Prisma.Decimal(0)).plus(row._sum.montant ?? 0));
+        }
+        // A known-currency expense cancelled in full has a confirmed zero total, not an absent total.
+        for (const row of cancelledAccounts) { const currency = accounts.get(row.caisseId); if (dossierExpenses && currency && !totals.has(currency)) totals.set(currency, new Prisma.Decimal(0)); }
+        return { counts, totauxParDevise: [...totals].map(([devise, montant]) => ({ devise, montant: montant.toFixed(2) })), sansDevise };
     }
 
     // ============================================================

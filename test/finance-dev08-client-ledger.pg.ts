@@ -128,26 +128,26 @@ test('PG — historique : tous les types distingués, annulations et retraits li
 
 test('PG — pagination backend : 10 par défaut, pages sans chevauchement ni trou, « voir plus » jusqu’au bout', async () => {
   const first = await ledger();
-  assert.deepEqual(first.historique.pagination, { total: 10, limit: 10, offset: 0, hasMore: false });
+  assert.deepEqual(first.historique.pagination, { total: 10, limit: 10, hasMore: false, nextCursor: null });
+  // DEV-12 — keyset cursor (date, id): pages of 4 until the end.
   const seen: string[] = [];
-  let offset = 0, guard = 0;
+  let cursor: string | undefined, guard = 0;
   for (;;) {
-    const page = (await ledger({ limit: 4, offset })).historique;
+    const page = (await ledger({ limit: 4, ...(cursor ? { cursor } : {}) })).historique;
     assert.ok(page.operations.length <= 4);
     seen.push(...page.operations.map((row: any) => row.id));
     assert.equal(page.pagination.total, 10);
-    assert.equal(page.pagination.hasMore, offset + page.operations.length < 10);
+    assert.equal(page.pagination.hasMore, page.pagination.nextCursor !== null);
     if (!page.pagination.hasMore) break;
-    offset += 4;
+    cursor = page.pagination.nextCursor;
     assert.ok(++guard < 5);
   }
   assert.equal(seen.length, 10);
   assert.equal(new Set(seen).size, 10, 'no row twice');
   assert.deepEqual(seen, (await everything()).map((row) => row.id), 'same order as the full list');
-  assert.equal((await ledger({ limit: 4, offset: 100 })).historique.operations.length, 0);
+  await bad(ledger({ cursor: 'pas-un-curseur' }), BadRequestException);
   await bad(ledger({ limit: 0 }), BadRequestException);
   await bad(ledger({ limit: 51 }), BadRequestException);
-  await bad(ledger({ offset: -1 }), BadRequestException);
   await bad(ledger({ limit: 'abc' }), BadRequestException);
 });
 
