@@ -3,6 +3,7 @@ import { FactureStatut, MoyenOperationCompte, Prisma, TypeLigneFacture } from '.
 import { PrismaService } from '../../prisma/prisma.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { CABINET_INFO } from '../../config/cabinet.config';
+import { invoiceFilename, renderInvoicePdf, type InvoicePdfInput } from './facture-pdf';
 import { CorrectionTauxAffichageDto, CreateFactureDto } from './dto/create-facture.dto';
 import { FinanceCancellationPermissionService } from '../finance/finance-cancellation-permission.service';
 import { DisplaySetting, displayEquivalent, displaySetting, sameDisplay } from './facture-display-currency';
@@ -36,6 +37,13 @@ export class FacturesService {
     // FINANCE F04.7.2d — the invoice tree (active imputations included) and the history of the withdrawn
     // imputations come from ONE RepeatableRead snapshot, read sequentially on its transaction client.
     return financeReadTransaction(this.prisma, tx => this.readDetailed(tx, id));
+  }
+
+  /** DEV-07 — the PDF is built from the recorded invoice (same read as the sheet); one document for download and print. */
+  async generatePdf(id: string): Promise<{ buffer: Buffer; filename: string }> {
+    const invoice = await this.findOne(id);
+    const buffer = await renderInvoicePdf(invoice as unknown as InvoicePdfInput);
+    return { buffer, filename: invoiceFilename(invoice.numero) };
   }
 
   /** Detailed invoice (findOne shape), read sequentially on one transaction client. */
@@ -120,7 +128,7 @@ export class FacturesService {
         id, numero, statut: result.ttc.greaterThan(0) ? resolveInvoiceStatus('0.00', result.ttc.toFixed(2), result.due) : FactureStatut.ENVOYEE,
         dossierId: result.dossier.id, clientId: result.dossier.clientId, source: 'DOSSIER', sourceLibelle: 'Facture du dossier ' + result.dossier.reference,
         dateEcheance: result.due, montantHT: result.ht, montantTVA: result.tax, montantTTC: result.ttc, tauxTVA: CABINET_INFO.tauxTVA,
-        note: dto.note?.trim() || null, mentionRCCM: CABINET_INFO.rccm, mentionNCC: CABINET_INFO.ncc,
+        note: dto.note?.trim() || null,
         ...(display && { deviseAffichage: display.devise, tauxAffichage: display.taux, tauxAffichageAt: new Date(), tauxAffichageParId: userId }),
         lignes: { create: result.lines },
       } });

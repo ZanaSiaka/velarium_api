@@ -1,6 +1,7 @@
 import { UseGuards } from '@nestjs/common';
 import { FinancialDataGuard } from '../../common/guards/financial-data.guard';
-import { Body, Controller, Get, Headers, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Post, Query, Res, StreamableFile } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
 import { CurrentUser, CurrentUserPayload } from '../../common/decorators/current-user.decorator';
@@ -24,6 +25,17 @@ export class FacturesController {
   @Get('taux-affichage/derniers')
   derniersTauxAffichage() {
     return this.facturesService.derniersTauxAffichage();
+  }
+
+  // DEV-07 — PDF of the invoice (same permissions as the invoice sheet). `inline=1` serves it for printing.
+  @Get(':id/pdf')
+  async pdf(@Param('id') id: string, @Query('inline') inline: string | undefined, @Res({ passthrough: true }) response: Response) {
+    const { buffer, filename } = await this.facturesService.generatePdf(id);
+    response.setHeader('Content-Type', 'application/pdf');
+    response.setHeader('Content-Disposition', `${inline === '1' ? 'inline' : 'attachment'}; filename="${filename}"`);
+    response.setHeader('Content-Length', buffer.length);
+    response.setHeader('Cache-Control', 'private, no-store');
+    return new StreamableFile(buffer);
   }
 
   @Get(':id')
