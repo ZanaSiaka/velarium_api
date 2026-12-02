@@ -37,7 +37,7 @@ export function renderInvitationEmail(payload: InvitationEmailPayload, options: 
   if (!role) throw new Error('Unknown invitation role.');
   const linkExpiry = formatDate(payload.expiresAt, options.timeZone);
   const passwordExpiry = formatDate(payload.provisionalExpiresAt, options.timeZone);
-  const subject = singleLine(`Invitation à rejoindre l’espace de travail Velarium — ${firm}`);
+  const subject = singleLine(`Invitation à rejoindre l’espace de travail — ${firm}`);
 
   const e = {
     firm: escapeHtml(firm), email: escapeHtml(payload.recipientEmail), role: escapeHtml(role),
@@ -46,11 +46,11 @@ export function renderInvitationEmail(payload: InvitationEmailPayload, options: 
   };
 
   const textContent = [
-    'Velarium',
+    firm,
     '',
     'Bonjour,',
     '',
-    `${firm} vous invite à rejoindre son espace de travail sur Velarium, la plateforme de gestion du cabinet.`,
+    `${firm} vous invite à rejoindre son espace de travail en ligne.`,
     '',
     `Adresse email professionnelle (identifiant permanent) : ${payload.recipientEmail}`,
     `Rôle attribué : ${role}`,
@@ -66,7 +66,7 @@ export function renderInvitationEmail(payload: InvitationEmailPayload, options: 
     'Seuls le lien et le mot de passe sont provisoires : votre adresse email professionnelle restera votre identifiant.',
     'Lors de l’activation, vous choisirez votre mot de passe personnel. Le mot de passe provisoire ne permet pas de se connecter.',
     '',
-    'Sécurité : si vous n’êtes pas à l’origine de cette demande ou ne connaissez pas ce cabinet, n’utilisez pas ce lien, ne communiquez pas ce mot de passe et supprimez ce message. Velarium ne vous demandera jamais ce mot de passe par téléphone ou par email.',
+    `Sécurité : si vous n’êtes pas à l’origine de cette demande ou ne connaissez pas ce cabinet, n’utilisez pas ce lien, ne communiquez pas ce mot de passe et supprimez ce message. ${firm} ne vous demandera jamais ce mot de passe par téléphone ou par email.`,
     '',
     'Cet email a été envoyé automatiquement, merci de ne pas y répondre.',
   ].join('\n');
@@ -83,10 +83,10 @@ export function renderInvitationEmail(payload: InvitationEmailPayload, options: 
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f4f5f7;">
 <tr><td align="center" style="padding:24px 12px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px;background-color:#ffffff;border:1px solid #e1e4e8;border-radius:6px;">
-<tr><td style="padding:24px 28px 8px 28px;font-size:20px;font-weight:bold;letter-spacing:0.5px;color:#14213d;">Velarium</td></tr>
+<tr><td style="padding:24px 28px 8px 28px;font-size:20px;font-weight:bold;letter-spacing:0.5px;color:#14213d;">${e.firm}</td></tr>
 <tr><td style="padding:8px 28px 0 28px;font-size:15px;line-height:1.6;">
 <p style="margin:0 0 12px 0;">Bonjour,</p>
-<p style="margin:0 0 16px 0;"><strong>${e.firm}</strong> vous invite à rejoindre son espace de travail sur Velarium, la plateforme de gestion du cabinet.</p>
+<p style="margin:0 0 16px 0;"><strong>${e.firm}</strong> vous invite à rejoindre son espace de travail en ligne.</p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 16px 0;font-size:14px;">
 <tr><td style="padding:4px 0;color:#52606d;">Adresse email professionnelle (identifiant permanent)</td></tr>
 <tr><td style="padding:0 0 8px 0;font-weight:bold;word-break:break-all;">${e.email}</td></tr>
@@ -112,7 +112,7 @@ export function renderInvitationEmail(payload: InvitationEmailPayload, options: 
 <p style="margin:0 0 8px 0;">Seuls le lien et le mot de passe sont provisoires : votre adresse email professionnelle restera votre identifiant. Lors de l’activation, vous choisirez votre mot de passe personnel. Le mot de passe provisoire ne permet pas de se connecter.</p>
 </td></tr>
 <tr><td style="padding:0 28px 24px 28px;">
-<p style="margin:0;padding:12px 16px;border-left:3px solid #b54708;background-color:#fffaeb;font-size:13px;line-height:1.5;color:#1f2933;"><strong>Sécurité :</strong> si vous n’êtes pas à l’origine de cette demande ou ne connaissez pas ce cabinet, n’utilisez pas ce lien, ne communiquez pas ce mot de passe et supprimez ce message. Velarium ne vous demandera jamais ce mot de passe par téléphone ou par email.</p>
+<p style="margin:0;padding:12px 16px;border-left:3px solid #b54708;background-color:#fffaeb;font-size:13px;line-height:1.5;color:#1f2933;"><strong>Sécurité :</strong> si vous n’êtes pas à l’origine de cette demande ou ne connaissez pas ce cabinet, n’utilisez pas ce lien, ne communiquez pas ce mot de passe et supprimez ce message. ${e.firm} ne vous demandera jamais ce mot de passe par téléphone ou par email.</p>
 </td></tr>
 </table>
 <p style="max-width:560px;margin:12px auto 0 auto;font-size:12px;color:#7b8794;">Cet email a été envoyé automatiquement, merci de ne pas y répondre.</p>

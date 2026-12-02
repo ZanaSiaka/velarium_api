@@ -58,6 +58,8 @@ test('Invitation : requête Brevo identique (URL, méthode, en-têtes, corps exa
     tags: ['velarium-invitation'],
     headers: { idempotencyKey: KEY, 'X-Mailin-custom': `velarium-delivery:${KEY}` },
   }));
+  // DEV-11 — the e-mail speaks in the firm's name: no product name, firm name in subject, header and security notice.
+  for (const part of [email.subject, email.htmlContent, email.textContent]) assert.ok(!/velarium/i.test(part) && part.includes(CABINET_INFO.nom));
   assert.equal(outcome.kind, 'SUBMITTED');
   assert.ok(outcome.kind === 'SUBMITTED' && outcome.provider === 'BREVO' && outcome.messageId === '<abc@smtp-relay.mailin.fr>');
 });
