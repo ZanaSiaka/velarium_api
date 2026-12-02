@@ -653,6 +653,10 @@ model Dossier {
 
   reference String @unique
 
+  // DEV-03 — numéro d'assignation : 1 à la création, +1 à chaque ajout d'un avocat responsable ou d'un collaborateur.
+  // Il identifie l'événement (clé de déduplication des notifications) ; 0 = dossier antérieur à DEV-03.
+  assignationVersion Int @default(0)
+
   type String?
 
   statut DossierStatut @default(EN_COURS)
@@ -1571,6 +1575,8 @@ enum DocumentVisibilite {
 // DEV-02 — mécanisme de notifications réutilisable : un type par événement métier (DEV-03 en ajoutera).
 enum TypeNotification {
   TACHE_ASSIGNEE
+  // DEV-03 — nouvel avocat responsable ou collaborateur d'un dossier.
+  DOSSIER_ASSIGNE
 }
 
 // DEV-02 — état de l'envoi e-mail d'une notification (AUCUN : notification interne seule).

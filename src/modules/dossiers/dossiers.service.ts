@@ -14,6 +14,7 @@ import {
   ForbiddenException,
   Injectable,
   NotFoundException,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 
@@ -46,13 +47,55 @@ import { FinancePermissionService } from '../finance/finance-permission.service'
 
 import { readDossierFinance } from './dossier-finance-read';
 
+import { NotificationsService } from '../notifications/notifications.service';
+import { dedupeKeyOf } from '../notifications/notification.contracts';
+
 @Injectable()
 export class DossiersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly activityLog: ActivityLogService,
     private readonly financePermissions: FinancePermissionService,
+    @Optional() private readonly notifications?: NotificationsService,
   ) { }
+
+  /**
+   * DEV-03 — notifies the NEW lead lawyer / collaborators of a dossier, INSIDE the business transaction (same
+   * commit or no notification at all). The author is never notified of their own assignment; a person who is
+   * both lead lawyer and collaborator gets one notification (lead lawyer wins). One event = one deduplication
+   * key (dossier, assignation number, recipient). Returns the ids to e-mail after the commit.
+   */
+  private async notifyDossierAssignees(
+    tx: Prisma.TransactionClient,
+    dossier: { id: string; reference: string; assignationVersion: number },
+    actorId: string,
+    targets: ReadonlyArray<{ userId: string; role: 'RESPONSABLE' | 'COLLABORATEUR' }>,
+  ): Promise<string[]> {
+    if (!this.notifications || !targets.length) return [];
+    const byUser = new Map<string, 'RESPONSABLE' | 'COLLABORATEUR'>();
+    for (const target of targets) if (target.userId !== actorId && byUser.get(target.userId) !== 'RESPONSABLE') byUser.set(target.userId, target.role);
+    if (!byUser.size) return [];
+    const actor = await tx.user.findUnique({ where: { id: actorId }, select: { name: true } });
+    const author = actor?.name ?? 'Un collaborateur du cabinet';
+    const ids: string[] = [];
+    for (const [userId, role] of byUser) {
+      const { id } = await this.notifications.createInTransaction(tx, {
+        destinataireId: userId,
+        auteurId: actorId,
+        type: 'DOSSIER_ASSIGNE',
+        titre: 'Nouveau dossier assigné',
+        message: `${author} vous a désigné ${role === 'RESPONSABLE' ? 'avocat responsable' : 'collaborateur'} du dossier ${dossier.reference}.`,
+        lien: `/dossiers/${encodeURIComponent(dossier.id)}`,
+        entiteType: 'Dossier',
+        entiteId: dossier.id,
+        dedupeKey: dedupeKeyOf('DOSSIER_ASSIGNE', dossier.id, dossier.assignationVersion, userId),
+        // E-mail: whitelisted values only (author and role): no reference, client, nature or court.
+        email: { variables: { assigneurNom: author, role } },
+      });
+      if (id) ids.push(id);
+    }
+    return ids;
+  }
 
   // ============================================================
   // LISTE DES DOSSIERS
@@ -241,6 +284,7 @@ export class DossiersService {
     // DEV-04.6 — optional indicative display currency of the opening-fee RECEIPT (manual rate), checked before any write.
     const receiptDisplay = displaySetting(dto.deviseAffichageFraisOuverture, dto.tauxAffichageFraisOuverture);
     let replayed = false;
+    let notificationIds: string[] = [];
 
     if (dto.fraisOuvertureRegles !== true) {
       throw new BadRequestException(
@@ -321,6 +365,7 @@ export class DossiersService {
           }
 
           replayed = false;
+          notificationIds = [];
           const existing = await tx.mouvementFinance.findUnique({ where: { id: openingFeeMovementId }, include: { dossier: true, recuEncaissement: { select: { deviseAffichage: true, tauxAffichage: true } } } });
           if (existing) {
             const dossierRow = existing.dossier;
@@ -598,6 +643,8 @@ export class DossiersService {
 
                 dateCloture: dto.statut === 'CLOTURE' ? new Date() : null,
 
+                assignationVersion: 1,
+
                 clientId:
                   dto.clientId,
 
@@ -655,6 +702,12 @@ export class DossiersService {
                 },
               },
             });
+
+          // DEV-03 — same transaction as the dossier: a failure below (opening fee, receipt...) cancels both.
+          notificationIds = await this.notifyDossierAssignees(tx, createdDossier, userId, [
+            { userId: dto.avocatResponsableId, role: 'RESPONSABLE' },
+            ...collaborateurIds.map((collaborateurId) => ({ userId: collaborateurId, role: 'COLLABORATEUR' as const })),
+          ]);
 
           // ======================================================
           // FRAIS NON REGLES
@@ -956,6 +1009,9 @@ export class DossiersService {
     // FINANCE F03 — a replay returns the existing dossier without a second audit entry.
     if (replayed) return this.findOne(dossier.id, userId);
 
+    // DEV-03 — e-mails only after the commit (outbox: retries, deduplication); never blocks the creation.
+    this.notifications?.scheduleEmail(notificationIds);
+
     await this.activityLog.log({
       userId,
 
@@ -1038,16 +1094,21 @@ export class DossiersService {
     }
     await this.findOne(id);
 
+    let notificationIds: string[] = [];
     const dossier =
       await this.dossierTransaction(
         async (tx) => {
+          notificationIds = [];
           if (dto.kycSoupcon !== undefined || dto.declarationSoupcon !== undefined) {
             const actor = await tx.user.findUnique({ where: { id: userId }, select: { active: true, role: true } });
             if (!actor?.active || actor.role !== Role.AVOCAT) throw new ForbiddenException('Informations KYC réservées aux avocats actifs.');
           }
           const current = await tx.dossier.findUniqueOrThrow({
             where: { id },
-            select: { statut: true, dateCloture: true, archive: true, kycSoupcon: true, declarationSoupcon: true },
+            select: {
+              statut: true, dateCloture: true, archive: true, kycSoupcon: true, declarationSoupcon: true,
+              avocatResponsableId: true, collaborateurs: { select: { userId: true } },
+            },
           });
           if (current.archive && dto.statut !== undefined && dto.statut !== 'CLOTURE') {
             throw new BadRequestException('Désarchivez le dossier avant de changer son statut.');
@@ -1091,13 +1152,26 @@ export class DossiersService {
               });
           }
 
-          return tx.dossier
+          // DEV-03 — only people who are NEW on the dossier (not already lead lawyer / collaborator) are notified;
+          // an unchanged assignment (same lead lawyer, same collaborators) produces nothing.
+          const knownCollaborators = new Set(current.collaborateurs.map((row) => row.userId));
+          const newTargets: { userId: string; role: 'RESPONSABLE' | 'COLLABORATEUR' }[] = [];
+          if (dto.avocatResponsableId !== undefined && dto.avocatResponsableId !== current.avocatResponsableId) {
+            newTargets.push({ userId: dto.avocatResponsableId, role: 'RESPONSABLE' });
+          }
+          for (const collaborateurId of collaborateurIds ?? []) {
+            if (!knownCollaborators.has(collaborateurId)) newTargets.push({ userId: collaborateurId, role: 'COLLABORATEUR' });
+          }
+
+          const updated = await tx.dossier
             .update({
               where: {
                 id,
               },
 
               data: {
+                ...(newTargets.length ? { assignationVersion: { increment: 1 } } : {}),
+
                 natureAffaire:
                   dto.natureAffaire,
 
@@ -1151,8 +1225,12 @@ export class DossiersService {
                   },
               },
             });
+          notificationIds = await this.notifyDossierAssignees(tx, updated, userId, newTargets);
+          return updated;
         },
       );
+
+    this.notifications?.scheduleEmail(notificationIds);
 
     await this.activityLog.log({
       userId,

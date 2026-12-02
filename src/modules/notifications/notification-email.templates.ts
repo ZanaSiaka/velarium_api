@@ -115,8 +115,30 @@ function renderTaskAssigned(variables: NotificationEmailVariables, context: Noti
   return { subject: title, htmlContent: built.html, textContent: built.text, tag: 'velarium-notification-tache' };
 }
 
+/**
+ * DOSSIER_ASSIGNE — variables: assigneurNom, role ('RESPONSABLE' | 'COLLABORATEUR'). Nothing else: no reference,
+ * no client, no nature of case, no court (the dossier is only reachable through the authenticated link).
+ */
+function renderDossierAssigned(variables: NotificationEmailVariables, context: NotificationEmailContext): RenderedNotificationEmail {
+  const author = text(variables.assigneurNom, 100) || 'Un collaborateur du cabinet';
+  const lead = variables.role === 'RESPONSABLE';
+  const title = 'Nouveau dossier assigné';
+  const built = layout(context, {
+    title,
+    preheader: `${author} vous a désigné ${lead ? 'avocat responsable' : 'collaborateur'} d’un dossier.`,
+    paragraphs: [
+      `${author} vous a désigné ${lead ? 'avocat responsable' : 'collaborateur'} d’un dossier.`,
+      'Pour des raisons de confidentialité, le détail du dossier n’est pas repris dans cet e-mail : consultez-le dans votre espace.',
+    ],
+    details: [['Votre rôle', lead ? 'Avocat responsable' : 'Collaborateur']],
+    cta: 'Consulter le dossier',
+  });
+  return { subject: title, htmlContent: built.html, textContent: built.text, tag: 'velarium-notification-dossier' };
+}
+
 const RENDERERS: Readonly<Record<TypeNotification, (variables: NotificationEmailVariables, context: NotificationEmailContext) => RenderedNotificationEmail>> = {
   TACHE_ASSIGNEE: renderTaskAssigned,
+  DOSSIER_ASSIGNE: renderDossierAssigned,
 };
 
 export function renderNotificationEmail(type: TypeNotification, variables: NotificationEmailVariables, context: NotificationEmailContext): RenderedNotificationEmail {
