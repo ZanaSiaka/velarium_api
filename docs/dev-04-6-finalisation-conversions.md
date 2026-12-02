@@ -154,19 +154,69 @@ Au passage, la suite complète a révélé deux harnais qui énumèrent les dép
 ## 8. Anomalies et points d'attention
 
 1. **TECH-04** (préexistant) : `finance-f04-5d-2` 8/9 (échéance figée dans le test). Non corrigé, comme demandé.
-2. **Empreintes des 5 anciennes migrations** (préexistant, constaté en DEV-04.4c) : le checksum enregistré par Neon diffère du fichier uniquement par les fins de ligne. Non bloquant ; la nouvelle migration est en LF strict comme les deux précédentes.
+2. **Empreintes d'anciennes migrations** (préexistant, constaté en DEV-04.4c ; **correction DEV-04.7** : seules **2** migrations, `20260713021625_init` et `20260713102259_add_user_active`, diffèrent du fichier de la copie de travail ; 3 autres, `20260928105808_add_google_calendar_sync`, `20261027000000_add_client_numero_contribuable` et `20261027010000_add_client_import_ledger`, correspondent à Neon avec leur copie CRLF mais pas à la version LF de l'index Git). Dans les 5 cas, seules les fins de ligne diffèrent. Non bloquant ; la nouvelle migration est en LF strict comme les deux précédentes.
 3. **Aucun reçu n'est encore associé à une facture** : la règle d'héritage est prête et testée mais sans circuit (décision §2). Un futur reçu de règlement devra appeler `receiptDisplayFromInvoice` dans sa transaction d'émission, sinon le reçu serait en FCFA seul.
 4. **PDF** : le contenu des PDF est compressé ; la correction d'espacement est prouvée par le module de formatage (aucun caractère hors WinAnsi, aucun U+202F), par le HTML et par la génération réussie des PDF. Un contrôle visuel du PDF reste à faire à la recette.
-5. **Migration non appliquée sur Neon** : elle ne peut pas l'être sans autorisation explicite, sauvegarde préalable et protocole habituel. Tant qu'elle n'est pas appliquée, le **nouveau code backend ne doit pas être déployé** (les colonnes du reçu n'existent pas sur Neon).
+5. **Migration sur Neon** : ~~non appliquée~~ → **appliquée le 2026-12-01 après autorisation et sauvegarde** (§10).
 6. **Ordre de mise en service** : migration d'abord, puis build backend, puis front. Le front seul reste compatible avec l'ancien backend (champs d'affichage facultatifs), mais l'enregistrement d'une devise de reçu exige le nouveau backend.
 
 ## 9. GO / NO GO pour la mise en service
 
 **GO technique** : tous les contrôles demandés sont conformes (héritage, reçus indépendants, paiements partiels, corrections ultérieures, documents, permissions, non-régression financière), les builds passent et les montants, soldes et agrégats sont prouvés inchangés.
 
-**NO GO tant que** (conditions de mise en service, hors de cette tâche) :
-1. commit des deux dépôts, sur autorisation, fichier par fichier ;
-2. autorisation explicite d'appliquer `20261201030000` sur Neon, après sauvegarde d'une branche fraîche, avec référence avant/après (empreintes des 43 tables, soldes et agrégats) ;
-3. recette navigateur (facture imprimée, reçu PDF et impression, formulaires de provision et de dossier).
+Conditions de mise en service au moment de la rédaction de ce rapport (levées par DEV-04.7, §10, sauf la recette) :
+1. ~~commit des deux dépôts~~ : fait (`a323c67`, `39bf147`) ;
+2. ~~application de `20261201030000` sur Neon avec sauvegarde et référence avant/après~~ : fait ;
+3. **recette navigateur** (facture imprimée, reçu PDF et impression, formulaires de provision et de dossier) : reste à faire.
 
 DEV-02 et DEV-05 ne sont pas commencés.
+
+## 10. DEV-04.7 — Mise en service
+
+Exécution le 2026-12-01, sur autorisation explicite. Une seule écriture sur Neon : la migration elle-même, sans aucune donnée métier ni donnée de test. Aucun `.env` modifié, aucun push, pas de Jest, aucun retour arrière automatique.
+
+### 10.1 Commits locaux (sans push)
+
+| Dépôt | SHA | Message | Fichiers |
+|---|---|---|---|
+| API | `a323c674a98521c80660e7a08a6adb4049d6dc57` | `feat(finance): freeze indicative display currency on receipts` | 18 |
+| Front | `39bf147892ba917cc5b80e954ec2771316efc628` | `feat(finance): show indicative display currency on receipts and printed invoices` | 15 |
+
+Diffs vérifiés avant commit : aucun secret (seule adresse : le faux courriel `secret@example.test` d'un test, qui prouve qu'un courriel n'est jamais exposé) ; les 34 migrations historiques sont inchangées ; fichiers ajoutés un par un.
+
+### 10.2 Protocole sur Neon
+
+| Étape | Résultat |
+|---|---|
+| Arrêt des services | Front puis backend, processus du projet vérifiés avant arrêt ; ports 3000 et 2026 libres. |
+| Cible | Connexion directe (`ep-rough-tree-••••`, sans pooler), timeline `6e41abf9`, base `neondb`, PostgreSQL 18.7. |
+| Référence avant migration | 22:46:53 UTC, lecture seule (`REPEATABLE READ READ ONLY`, annulée) : 34 migrations, 43 tables, 645 lignes, empreinte par table (`RecuEncaissement` hors ses 4 futures colonnes), 13 soldes, agrégats. SHA-256 du fichier de référence : `94eafa31b72bb184251888c4751139d324c6cdc95a02bc37c383b5949de1ecee`. |
+| Écart expliqué avant la référence | Depuis la migration DEV-04.4 : 1 facture (`FACT-2026-023`, 2 360 000,00 TTC, EUR à 655,975, sans paiement), 1 ligne et 1 entrée de journal, créées par l'application à 17:19 UTC lors de la recette navigateur. Soldes, paiements, mouvements, provisions et reçus identiques. |
+| Fraîcheur | Contrôles à 22:58:39 et 23:01:43 UTC : **aucun écart** avec la référence. La base est restée inchangée depuis 17:19 UTC : toute branche créée après cet instant en contient l'état exact. |
+| Sauvegarde | Branche Neon de `production` créée par l'utilisateur après l'arrêt des services (confirmée par écrit). **Nom, branche parente et date de création déclarés par l'utilisateur et non vérifiés** : la capture annoncée n'a pas été transmise et aucun accès à l'API Neon n'est disponible depuis l'environnement de travail. La fraîcheur des données est établie par les contrôles ci-dessus ; la branche parente reste à vérifier dans la console. |
+| Empreinte de la migration | `c745df608b07774e859e1ed83a3d1ec2b63af17ec02ff4d2834c19da5cf1b446`, identique au fichier et au commit `a323c67`. |
+| Application | `prisma migrate deploy` par la connexion directe : « All migrations have been successfully applied ». `migrate status` : « Database schema is up to date », 35 migrations. |
+
+### 10.3 Contrôle post-migration (lecture seule) : 25/25 conformes
+
+| Groupe | Résultat |
+|---|---|
+| Cible | Même timeline et même hôte direct ; transaction en lecture seule. |
+| Migrations | 35 appliquées ; `20261201030000` terminée, non annulée, checksum enregistré = SHA-256 validé ; aucune en échec, annulée ou en attente ; les 34 lignes historiques inchangées ; écarts de checksum limités aux migrations anciennes connues (fins de ligne) et jamais sur la nouvelle. |
+| Données | Les 43 tables existantes ont les mêmes lignes et les mêmes empreintes ; aucune table ajoutée ni supprimée. |
+| Finance | 13 comptes XOF (12 actifs), contrainte XOF validée, 13 soldes individuels et solde global **4 378 271,00** identiques ; agrégats identiques (23 factures, 12 paiements, 17 provisions, 3 imputations, 37 mouvements, 5 annulations, 15 frais, 13 reçus) ; mouvements par type, reçus par type et factures par statut identiques ; factures avec devise d'affichage (1) et corrections (0) inchangées. |
+| Structure | 4 colonnes ajoutées à `RecuEncaissement`, aucune retirée ; enum `SourceTauxAffichage` = FACTURE, MANUEL ; contrainte `recu_affichage_coherence_check` et clé étrangère RESTRICT, validées ; 2 index ; trigger `RecuEncaissement_affichage_immutable` (ROW, BEFORE UPDATE) actif ; fonction `recu_affichage_immutable` ; objets existants inchangés. |
+| Reçus | Les **13 anciens reçus** (7 frais d'ouverture, 6 provisions) sont tous en **FCFA seul** (4 colonnes NULL), aucun avec devise. |
+
+Les scripts de référence et de contrôle avaient d'abord été validés sur une base locale jetable réellement migrée (25/25), puis lancés à blanc.
+
+### 10.4 Build et services
+
+- `prisma generate` (Prisma 7.8.0) puis `nest build` : sans erreur ; nouveaux modules présents dans `dist`.
+- Backend sur 2026 : démarré sans erreur, avec `GET /api/factures/taux-affichage/derniers` et `POST /api/factures/:id/taux-affichage`.
+- Front `next dev` sur 3000 : prêt en 11 s, sans erreur.
+- Disponibilité : `GET /api/factures/taux-affichage/derniers`, `/api/factures`, `/api/recus` et `/api/provisions` répondent **401** sans session (routes présentes, authentification active) ; une route inexistante répond 404 ; `/`, `/honoraires/nouvelle`, `/recus/:id` et `/dossiers/nouveau` redirigent vers `/auth/login`, qui répond 200.
+
+### 10.5 Décision
+
+**GO pour la recette navigateur finale.** Reste à faire : la recette (facture imprimée, reçu PDF et impression, formulaires de provision et de dossier) et la vérification dans la console Neon de la branche parente de la sauvegarde. DEV-02 et DEV-05 ne sont pas commencés.
