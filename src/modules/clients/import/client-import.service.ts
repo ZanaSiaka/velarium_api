@@ -1,5 +1,6 @@
 ﻿import { BadRequestException, ConflictException, ForbiddenException, GoneException, HttpException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'crypto';
+import { toE164 } from '../../../common/phone/phone';
 import { validateSync } from 'class-validator';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { ClientType, Prisma, Role } from '../../../../generated/prisma/client';
@@ -67,12 +68,14 @@ export class ClientImportService {
       const data: CreateClientDto = {
         type, nom: cells.nom?.trim().replace(/\s+/g, ' ') || '',
         email: normalize(cells.email) || null,
-        telephone: cells.telephone?.trim() || null,
+        // DEV-10 — a valid number (national Ivorian or international) is stored in E.164; an invalid one rejects the row.
+        telephone: cells.telephone?.trim() ? (toE164(cells.telephone) ?? cells.telephone.trim()) : null,
         adresse: cells.adresse?.trim() || null,
         numeroContribuable: cells.numeroContribuable?.trim() || null,
         notes: cells.notes?.trim() || null,
       };
       const errors = [...row.issues];
+      if (cells.telephone?.trim() && !toE164(cells.telephone)) errors.push('Numéro de téléphone invalide : indiquez un numéro valide avec son indicatif (ex. +225 07 00 00 00 00).');
       for (const error of validateSync(Object.assign(new CreateClientDto(), data))) {
         errors.push(({ type: 'Type requis : PARTICULIER ou ENTREPRISE.', nom: 'Nom obligatoire.', email: 'Adresse email invalide.' } as Record<string, string>)[error.property] || 'Valeur invalide : ' + error.property);
       }

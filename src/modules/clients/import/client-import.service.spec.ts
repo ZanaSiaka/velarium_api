@@ -38,12 +38,14 @@ describe('client import preview and atomic confirmation', () => {
     });
     service = new ClientImportService(db);
   });
-  const file = () => upload([['PARTICULIER', 'Alice', ' Alice@EXAMPLE.COM ', '00123'], [' entreprise ', 'Cabinet', '', '', '', ' CI-123 ']]);
+  const file = () => upload([['PARTICULIER', 'Alice', ' Alice@EXAMPLE.COM ', '07 08 09 10 11'], [' entreprise ', 'Cabinet', '', '', '', ' CI-123 ']]);
 
   it('previews all seven columns of an openpyxl workbook without any writes', async () => {
     const buffer = readFileSync(join(__dirname, '__fixtures__', 'openpyxl.xlsx'));
     const result = await service.preview({ originalname: 'clients.xlsx', buffer, size: buffer.length }, 'owner');
-    expect(result.totals).toMatchObject({ total: 1, valid: 1, invalid: 0, duplicate: 0 });
+    expect(result.totals).toMatchObject({ total: 1, valid: 0, invalid: 1, duplicate: 0 });
+    // DEV-10 — the fixture phone « 00123456 » is not a valid number: the row is rejected, the cell is kept as read.
+    expect(result.rows[0].errors.join(' ')).toContain('Numéro de téléphone invalide');
     expect(result.rows[0].data).toEqual({ type: 'ENTREPRISE', nom: 'Cabinet Test', email: 'contact@example.test', telephone: '00123456', adresse: 'Conakry', numeroContribuable: '001122', notes: 'Note de test' });
     expect(state).toEqual({ clients: [], batches: [], identities: [], logs: [] });
     expect(db.$transaction).not.toHaveBeenCalled();
@@ -52,7 +54,7 @@ describe('client import preview and atomic confirmation', () => {
   it('previews without any writes and normalizes particular/enterprise data', async () => {
     const preview = await service.preview(file(), 'owner');
     expect(preview.totals.valid).toBe(2);
-    expect(preview.rows[0].data).toMatchObject({ type: 'PARTICULIER', nom: 'Alice', email: 'alice@example.com', telephone: '00123' });
+    expect(preview.rows[0].data).toMatchObject({ type: 'PARTICULIER', nom: 'Alice', email: 'alice@example.com', telephone: '+2250708091011' });
     expect(preview.rows[1].data).toMatchObject({ type: 'ENTREPRISE', numeroContribuable: 'CI-123' });
     expect(state).toEqual({ clients: [], batches: [], identities: [], logs: [] });
     expect(db.$transaction).not.toHaveBeenCalled();

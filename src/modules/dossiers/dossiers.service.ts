@@ -48,6 +48,7 @@ import { FinancePermissionService } from '../finance/finance-permission.service'
 import { readDossierFinance } from './dossier-finance-read';
 
 import { assertPaymentMethodAllowed } from '../../common/finance/payment-methods';
+import { normalizePhoneForWrite, phoneForUpdate } from '../../common/phone/phone';
 import { NotificationsService } from '../notifications/notifications.service';
 import { dedupeKeyOf } from '../notifications/notification.contracts';
 
@@ -607,9 +608,7 @@ export class DossiersService {
                   null,
 
                 avocatClientTelephone:
-                  dto.avocatClientTelephone
-                    ?.trim() ||
-                  null,
+                  normalizePhoneForWrite(dto.avocatClientTelephone),
 
                 juridiction:
                   dto.juridiction
@@ -1051,7 +1050,7 @@ export class DossiersService {
             where: { id },
             select: {
               clientId: true, statut: true, dateCloture: true, archive: true, kycSoupcon: true, declarationSoupcon: true,
-              avocatResponsableId: true, collaborateurs: { select: { userId: true } },
+              avocatClientTelephone: true, avocatResponsableId: true, collaborateurs: { select: { userId: true } },
             },
           });
           if (current.archive && dto.statut !== undefined && dto.statut !== 'CLOTURE') {
@@ -1145,10 +1144,8 @@ export class DossiersService {
 
                 avocatClientEmail: dto.avocatClientEmail === undefined ? undefined : dto.avocatClientEmail?.trim() || null,
 
-                avocatClientTelephone:
-                  dto.avocatClientTelephone === undefined
-                    ? undefined
-                    : dto.avocatClientTelephone?.trim() || null,
+                // DEV-10 — unchanged historical numbers are never rewritten nor blocked.
+                avocatClientTelephone: phoneForUpdate(dto.avocatClientTelephone, current.avocatClientTelephone),
 
                 juridiction:
                   dto.juridiction === undefined

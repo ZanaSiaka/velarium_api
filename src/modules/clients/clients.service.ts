@@ -4,6 +4,7 @@ import { readWithdrawnImputations } from '../../common/finance/imputation-histor
 import { financeReadTransaction } from '../../common/finance/treasury';
 import { sumMoney } from '../../common/finance/financial-read';
 import { readDossierFinance } from '../dossiers/dossier-finance-read';
+import { normalizePhoneForWrite, phoneForUpdate } from '../../common/phone/phone';
 import { DOSSIER_PUBLIC_SELECT } from '../../common/dossier-projections';
 import { ClientType } from '../../../generated/prisma/client';
 import { validateSync } from 'class-validator';
@@ -103,6 +104,8 @@ export class ClientsService {
   async create(dto: CreateClientDto, userId: string) {
     const errors = validateSync(Object.assign(new CreateClientDto(), dto));
     if (errors.length > 0) throw new BadRequestException(errors);
+    // DEV-10 — new numbers are validated and stored in E.164.
+    const telephone = normalizePhoneForWrite(dto.telephone);
     const numeroContribuable = dto.numeroContribuable?.trim() || null;
     if (numeroContribuable && dto.type !== ClientType.ENTREPRISE) {
       throw new BadRequestException('Le numéro contribuable est réservé aux entreprises.');
@@ -113,7 +116,7 @@ export class ClientsService {
         numeroContribuable,
         nom: dto.nom,
         email: dto.email || null,
-        telephone: dto.telephone || null,
+        telephone,
         adresse: dto.adresse || null,
         notes: dto.notes || null,
       },
@@ -151,7 +154,8 @@ export class ClientsService {
         numeroContribuable,
         nom: dto.nom,
         email: dto.email === undefined ? undefined : dto.email || null,
-        telephone: dto.telephone === undefined ? undefined : dto.telephone || null,
+        // DEV-10 — an unchanged (possibly historical, non-conforming) number is left exactly as stored.
+        telephone: phoneForUpdate(dto.telephone, current.telephone),
         adresse: dto.adresse === undefined ? undefined : dto.adresse || null,
         notes: dto.notes === undefined ? undefined : dto.notes || null,
       },
