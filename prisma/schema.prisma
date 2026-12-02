@@ -1783,6 +1783,9 @@ enum TypeRecuEncaissement {
   FRAIS_OUVERTURE_DOSSIER
 
   PROVISION
+
+  // DEV-05 — règlement (partiel ou intégral) d'une facture : un paiement = un reçu, émis dans la même transaction.
+  PAIEMENT_FACTURE
 }
 
 /**

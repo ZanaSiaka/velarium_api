@@ -45,7 +45,7 @@ const MOVEMENT_SQL = `(SELECT json_build_object('id', m."id", 'type', m."type"::
     'caisse', ${account('m."caisseId"', 'mk')}, 'caisseDestination', ${account('m."caisseDestinationId"', 'md')},
     'dossier', (SELECT json_build_object('id', dd."id", 'reference', dd."reference") FROM "Dossier" dd WHERE dd."id" = m."dossierId"),
     'paiement', ${idOf('Paiement', 'mouvementFinanceId', 'mp')}, 'provision', ${idOf('Provision', 'mouvementFinanceId', 'mv')},
-    'fraisOuvertureDossier', ${idOf('FraisOuvertureDossier', 'mouvementFinanceId', 'mf')}, 'recuEncaissement', ${idOf('RecuEncaissement', 'mouvementFinanceId', 'mr')},
+    'fraisOuvertureDossier', ${idOf('FraisOuvertureDossier', 'mouvementFinanceId', 'mf')}, 'recuEncaissement', (SELECT json_build_object('id', mr."id", 'type', mr."type"::text) FROM "RecuEncaissement" mr WHERE mr."mouvementFinanceId" = m."id"),
     'contrePassation', ${idOf('MouvementFinance', 'contrePasseMouvementId', 'mc')}, 'annulationOrigine', ${idOf('AnnulationFinanciere', 'mouvementOrigineId', 'ma')})
   FROM "Paiement" tp JOIN "MouvementFinance" m ON m."id" = tp."mouvementFinanceId" WHERE tp."id" = $1)`;
 
@@ -92,7 +92,7 @@ export type PaymentMovement = {
   paiement: { id: string } | null;
   provision: { id: string } | null;
   fraisOuvertureDossier: { id: string } | null;
-  recuEncaissement: { id: string } | null;
+  recuEncaissement: { id: string; type: string } | null;
   contrePassation: { id: string } | null;
   annulationOrigine: { id: string } | null;
 };

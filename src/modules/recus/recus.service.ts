@@ -257,6 +257,9 @@ export class RecusService {
             case 'PROVISION':
                 return 'Provision';
 
+            case 'PAIEMENT_FACTURE':
+                return 'Règlement de facture';
+
             default:
                 return type;
         }

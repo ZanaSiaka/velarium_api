@@ -139,7 +139,7 @@ export const TARGET_INCLUDE = {
   paiement: { select: { id: true } },
   provision: { select: { id: true } },
   fraisOuvertureDossier: { select: { id: true } },
-  recuEncaissement: { select: { id: true } },
+  recuEncaissement: { select: { id: true, type: true } },
   contrePassation: { select: { id: true } },
   annulationOrigine: { select: { id: true } },
 } satisfies Prisma.MouvementFinanceInclude;
@@ -442,7 +442,8 @@ export function paymentCancellationAnalysis(
     movement.paiement?.id === payment.id &&
     !movement.provision &&
     !movement.fraisOuvertureDossier &&
-    !movement.recuEncaissement &&
+    // DEV-05 — the receipt of the payment itself (PAIEMENT_FACTURE) is expected; any other receipt is not.
+    (!movement.recuEncaissement || movement.recuEncaissement.type === 'PAIEMENT_FACTURE') &&
     amount.isFinite() &&
     amount.greaterThan(0) &&
     amount.decimalPlaces() <= 2 &&

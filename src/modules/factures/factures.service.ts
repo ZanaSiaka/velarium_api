@@ -11,6 +11,7 @@ import { financeReadTransaction, lockTreasuryAccounts, treasuryTransaction } fro
 import { readWithdrawnImputations, serializeImputationHistory } from '../../common/finance/imputation-history';
 import { readInvoiceTree, readInvoiceTrees } from '../../common/finance/billing-tree-read';
 import { allocateBillingNumber, billingAmount, lockBillingRows, openingFeeSettlement, openingFeeSettlementLog, readInvoiceBalance, resolveInvoiceStatus, serializeBillingInvoice } from '../../common/finance/billing';
+import { receiptDisplayFromInvoice } from '../../common/finance/receipt-display';
 import { assertSameRequest, idempotentId, normalizedText, requireIdempotencyKey, sameMoney, sameOptionalDate } from '../../common/finance/idempotency';
 
 function allowedMethods(type: string, configured: MoyenOperationCompte[]) {
@@ -186,6 +187,17 @@ export class FacturesService {
         date, caisseId: account.id, moyenPaiement: method, userId, dossierId: invoice.dossierId,
       } });
       const payment = await tx.paiement.create({ data: { id: paymentId, factureId: id, montant: amount, datePaiement: date, moyenPaiement: method, note: dto.note?.trim() || null, mouvementFinanceId: movement.id } });
+      // DEV-05 — one payment = one receipt, in THIS transaction (payment, movement, receipt and log commit together
+      // or not at all). Idempotence: the replay returns above; the movement id is deterministic and the receipt's
+      // mouvementFinanceId is unique. The display rate is inherited from the invoice (DEV-04.6 rule, invoice locked
+      // above) and frozen: the equivalent applies to the amount encashed, never to the invoice total.
+      const numeroRecu = await allocateBillingNumber(tx, 'REC', date.getUTCFullYear());
+      const receipt = await tx.recuEncaissement.create({ data: {
+        numero: numeroRecu, type: 'PAIEMENT_FACTURE', montant: amount, dateEmission: date, recuDe: invoice.client.nom,
+        compteLibelle: account.institution ? account.nom + ' - ' + account.institution : account.nom, moyenPaiement: method,
+        referencePaiement: dto.reference?.trim() || null, objet: 'Règlement de la facture ' + invoice.numero, note: dto.note?.trim() || null,
+        dossierId: invoice.dossierId, mouvementFinanceId: movement.id, createdById: userId, ...(await receiptDisplayFromInvoice(tx, id)),
+      } });
       const settled = new Prisma.Decimal(balance.totalRegle!).plus(amount);
       const status = resolveInvoiceStatus(settled.toFixed(2), invoice.montantTTC.toFixed(2), invoice.dateEcheance);
       await tx.facture.update({ where: { id }, data: { statut: status } });
@@ -195,7 +207,7 @@ export class FacturesService {
       if (feeRule.kind === 'SETTLE') await tx.fraisOuvertureDossier.update({ where: { id: feeRule.id }, data: { statut: 'PAYE', datePaiement: date } });
       await this.activityLog.log({ userId, action: 'PAIEMENT_ENREGISTRE', entityType: 'Facture', entityId: id, dossierId: invoice.dossierId,
         metadata: { numero: invoice.numero, montant: amount.toNumber(), montantExact: amount.toFixed(2), devise: account.devise, dateMetier: date.toISOString(), caisseId: account.id, moyenPaiement: method,
-          paiementId: payment.id, mouvementFinanceId: movement.id, reference: dto.reference ?? null,
+          paiementId: payment.id, mouvementFinanceId: movement.id, recuId: receipt.id, numeroRecu, reference: dto.reference ?? null,
           totalPaiements: new Prisma.Decimal(balance.totalPaiements!).plus(amount).toNumber(),
           totalImputationsProvision: Number(balance.totalImputationsProvision), totalProvisionsLegacy: Number(balance.totalProvisionsLegacy),
           totalProvisions: Number(balance.totalProvisions), totalRegle: settled.toNumber(), solde: invoice.montantTTC.minus(settled).toNumber(),
