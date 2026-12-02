@@ -30,10 +30,11 @@ export type ImputationHistoryRecord = Prisma.ImputationProvisionGetPayload<{ sel
  */
 export async function readWithdrawnImputations(
   db: Prisma.TransactionClient,
-  scope: { dossierId: string } | { provisionIds: readonly string[] } | { factureIds: readonly string[] },
+  scope: { dossierId: string } | { dossierIds: readonly string[] } | { provisionIds: readonly string[] } | { factureIds: readonly string[] },
 ): Promise<ImputationHistoryRecord[]> {
   const where: Prisma.ImputationProvisionWhereInput = { ...WITHDRAWN_IMPUTATION_WHERE,
     ...('dossierId' in scope ? { provision: { is: { dossierId: scope.dossierId } } }
+      : 'dossierIds' in scope ? { provision: { is: { dossierId: { in: [...scope.dossierIds] } } } }
       : 'provisionIds' in scope ? { provisionId: { in: [...scope.provisionIds] } }
       : { factureId: { in: [...scope.factureIds] } }) };
   const { facture, provision, createdBy, retraitPar, ...scalars } = IMPUTATION_HISTORY_SELECT;

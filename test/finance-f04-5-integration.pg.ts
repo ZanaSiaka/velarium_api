@@ -280,8 +280,9 @@ test('PG — lectures : dossier, client, liste des paiements, reçus (API, PDF, 
   const row = ledger.consolidation.provisions.find((r: any) => r.id === p);
   assert.deepEqual([row.annule, row.annulation.motif, row.montantInitial, row.montantDisponible, row.mode, row.encaissementConfirme], [true, MOTIF, '900.00', '0.00', 'ANNULEE', false]);
   assert.equal(ledger.consolidation.provisions.find((r: any) => r.id === kept).annule, false);
-  const situation: any = await clients.getLivrePaiements(clientId);
-  assert.ok(situation.operations.some((op: any) => op.id === p && op.type === 'PROVISION' && op.annule === true && op.annulation.motif === MOTIF));
+  const situation: any = await clients.getLivrePaiements(clientId, { limit: 50 } as any);
+  assert.ok(situation.historique.operations.some((op: any) => op.id === 'PROVISION:' + p && op.type === 'PROVISION' && op.statut === 'ANNULE'));
+  assert.ok(situation.historique.operations.some((op: any) => op.id === 'ANNULATION:PROVISION:' + p && op.motif === MOTIF));
   const list: any[] = await paiementsList.findAll();
   assert.deepEqual([list.find(r => r.id === p)?.annule, list.find(r => r.id === kept)?.annule], [true, false]);
   // Receipts: kept, flagged, mention in the API, the PDF and the print HTML.

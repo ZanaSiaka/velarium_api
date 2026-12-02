@@ -1,5 +1,7 @@
-import { isCancelledCash, paymentCancellation } from '../../common/finance/billing';
 import { readClientLedger } from '../../common/finance/billing-tree-read';
+import { buildLedgerOperations, pageLedger, parseLedgerQuery, type LedgerQuery } from '../../common/finance/client-ledger';
+import { readWithdrawnImputations } from '../../common/finance/imputation-history';
+import { financeReadTransaction } from '../../common/finance/treasury';
 import { sumMoney } from '../../common/finance/financial-read';
 import { readDossierFinance } from '../dossiers/dossier-finance-read';
 import { DOSSIER_PUBLIC_SELECT } from '../../common/dossier-projections';
@@ -44,11 +46,17 @@ export class ClientsService {
     return client;
   }
 
-  async getLivrePaiements(id: string) {
+  async getLivrePaiements(id: string, rawQuery: LedgerQuery = {}) {
+    const query = parseLedgerQuery(rawQuery);
     // FINANCE F04.7.2c — ONE targeted statement (billing-tree-read.ts): exactly the inputs of
     // readDossierFinance and of the operations below, for every dossier of the client (same orders).
-    const ledger = await readClientLedger(this.prisma, id);
-    if (!ledger) throw new NotFoundException('Client introuvable.');
+    // DEV-08 — the ledger and the withdrawn-imputation history come from ONE snapshot.
+    const { ledger, withdrawn } = await financeReadTransaction(this.prisma, async tx => {
+      const read = await readClientLedger(tx, id);
+      if (!read) throw new NotFoundException('Client introuvable.');
+      return { ledger: read, withdrawn: await readWithdrawnImputations(tx, { dossierIds: read.dossiers.map(row => row.id).filter(dossierId => !query.dossierId || dossierId === query.dossierId) }) };
+    });
+    if (query.dossierId && !ledger.dossiers.some(row => row.id === query.dossierId)) throw new NotFoundException('Dossier introuvable pour ce client.');
     const client = { ...ledger.client, dossiers: ledger.dossiers };
     const ledgers = client.dossiers.map(dossier => readDossierFinance({ ...dossier, client: { id: client.id, nom: client.nom } }));
     const total = (key: keyof (typeof ledgers)[number]['montants']) => sumMoney(ledgers.map(row => row.montants[key]));
@@ -58,25 +66,37 @@ export class ClientsService {
       totalEncaisse: total('totalEncaisse'), totalEncaisseGlobal: total('totalEncaisseGlobal'),
       solde: total('resteAPayer'), tropPercu: total('tropPercu'), totalBrouillons: total('totalBrouillons') };
     const numeric = (value: string | null) => value === null ? null : Number(value);
-    const operations = client.dossiers.flatMap(dossier => [
-      ...dossier.factures.flatMap(facture => facture.paiements.map(payment => ({
-        id: payment.id, type: 'PAIEMENT', date: payment.datePaiement, montant: payment.montant.toNumber(), montantExact: payment.montant.toFixed(2),
-        moyenPaiement: payment.moyenPaiement, note: payment.note, dossier: { id: dossier.id, reference: dossier.reference },
-        facture: { id: facture.id, numero: facture.numero, montantTTC: facture.montantTTC.toNumber() },
-        // FINANCE F04.4 — kept in the history, excluded from the totals (computed by readDossierFinance).
-        annule: isCancelledCash(payment.mouvementFinance), annulation: paymentCancellation(payment.mouvementFinance),
-      }))),
-      ...dossier.provisions.map(provision => ({
-        id: provision.id, type: 'PROVISION', date: provision.datePaiement, montant: provision.montant.toNumber(), montantExact: provision.montant.toFixed(2),
-        moyenPaiement: provision.moyenPaiement, note: provision.note, dossier: { id: dossier.id, reference: dossier.reference }, facture: null,
-        // FINANCE F04.5 — kept in the history, excluded from the totals (computed by readDossierFinance).
-        annule: isCancelledCash(provision.mouvementFinance), annulation: paymentCancellation(provision.mouvementFinance),
-      })),
-    ]).sort((a, b) => a.date.getTime() - b.date.getTime());
+    // DEV-08 — consolidated history (all dossiers or the filtered one), paginated on the backend. The summary follows the
+    // dossier filter only (never the period or the type): it describes the situation, not the page.
+    const inScope = client.dossiers.map((dossier, index) => ({ dossier, consolidation: ledgers[index] })).filter(row => !query.dossierId || row.dossier.id === query.dossierId);
+    const scopedTotal = (key: keyof (typeof ledgers)[number]['montants']) => sumMoney(inScope.map(row => row.consolidation.montants[key]));
+    const everything = buildLedgerOperations(inScope, withdrawn);
+    // DEV-08 — an unknown is never turned into zero. A dossier with no opening-fee record contributes its known encashments
+    // only (payments, provisions) and is REPORTED as incomplete; an ambiguous fee makes the figure unavailable (null).
+    const withoutFee = inScope.filter(row => row.consolidation.fraisOuverture === null);
+    const netEncashment = (row: (typeof ledgers)[number]) => row.fraisOuverture === null ? row.montants.totalEncaisse : row.montants.totalEncaisseGlobal;
+    const feeRows = inScope.filter(row => row.consolidation.fraisOuverture !== null);
+    const synthese = {
+      avertissements: [...new Set(inScope.flatMap(row => row.consolidation.avertissements))].filter(message => !message.startsWith('Frais d’ouverture non enregistrés')),
+      portee: query.dossierId ? 'DOSSIER' : 'CLIENT', devise: 'XOF',
+      totalFacture: scopedTotal('totalFacture'), totalEncaissementsNets: sumMoney(inScope.map(row => netEncashment(row.consolidation))), resteAPayer: scopedTotal('resteAPayer'),
+      provisionsDisponibles: scopedTotal('totalProvisionsDisponibles'), totalPaiements: scopedTotal('totalPaiements'),
+      totalProvisionsEncaissees: scopedTotal('totalProvisionsEncaissees'), totalFraisOuvertureEncaisse: feeRows.length === 0 ? null : sumMoney(feeRows.map(row => row.consolidation.montants.totalFraisOuvertureEncaisse)),
+      historiqueIncomplet: {
+        dossiersSansFraisEnregistres: withoutFee.length,
+        operationsAVerifier: everything.filter(row => row.statut === 'A_VERIFIER').length,
+        montantsIndisponibles: inScope.filter(row => netEncashment(row.consolidation) === null).length,
+      },
+      totalImputationsActives: scopedTotal('totalProvisionsImputees'), tropPercu: scopedTotal('tropPercu'),
+      // Cancelled operations are listed but excluded from every total above; the amount is given for information.
+      totalAnnule: sumMoney(everything.filter(row => row.statut === 'ANNULE').map(row => row.montant)),
+    };
+    const historique = { ...pageLedger(everything, query), filtres: { dossierId: query.dossierId, du: rawQuery.du || null, au: rawQuery.au || null, type: query.type } };
     return { client: { id: client.id, nom: client.nom, email: client.email, telephone: client.telephone },
       totalFacture: numeric(montants.totalFacture), totalPaiements: numeric(montants.totalPaiements),
       totalProvisions: numeric(montants.totalProvisions), totalEncaisse: numeric(montants.totalEncaisse), solde: numeric(montants.solde),
-      tropPercu: numeric(montants.tropPercu), montants, operations,
+      tropPercu: numeric(montants.tropPercu), montants, synthese, historique,
+      dossiers: client.dossiers.map(row => ({ id: row.id, reference: row.reference })),
       avertissements: [...new Set(ledgers.flatMap(row => row.avertissements))], perimetreFactures: 'HORS_BROUILLONS' };
   }
 

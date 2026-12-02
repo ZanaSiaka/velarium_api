@@ -626,7 +626,8 @@ test('Oracle anciens livres : client et dossier identiques à l’ancienne lectu
       'consolidation identique par dossier',
     );
     const answer = await measure(() => clients.getLivrePaiements(client));
-    assert.equal(answer.total, 1);
+    // DEV-08 — one targeted statement + the withdrawn-imputation history (same snapshot).
+    assert.ok(answer.total >= 1 && answer.total <= 6, `client : ${answer.total} requêtes`);
   }
   for (const dossier of await prisma.dossier.findMany({
     select: { id: true },
@@ -702,7 +703,7 @@ test('Requêtes : 1 instruction ciblée par circuit (+ historique des retraits v
       client: 15,
       dossier: 12,
     };
-    const withHistory = new Set(['one', 'dossier']);
+    const withHistory = new Set(['one', 'dossier', 'client']);
     for (const [name, m] of Object.entries(run)) {
       assert.ok(
         m.total <= targets[name],

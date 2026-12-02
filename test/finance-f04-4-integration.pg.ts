@@ -138,8 +138,9 @@ test('PG — cohérence : tableaux de bord, derniers paiements, livre du dossier
   assert.deepEqual([invoiceLedger.montantRegle, invoiceLedger.resteAPayer, ledger.consolidation.montants.totalPaiements], ['0.00', '1180.00', '0.00']);
   const listed = invoiceLedger.paiements.find((row: any) => row.id === p);
   assert.deepEqual([listed.annule, listed.encaissementConfirme, listed.annulation.motif], [true, true, MOTIF]);
-  const situation: any = await clients.getLivrePaiements(clientId);
-  assert.ok(situation.operations.some((op: any) => op.id === p && op.annule === true));
+  const situation: any = await clients.getLivrePaiements(clientId, { limit: 50 } as any);
+  assert.ok(situation.operations === undefined, 'DEV-08: the unpaginated list is gone');
+  assert.ok(situation.historique.operations.some((op: any) => op.id === 'PAIEMENT:' + p && op.statut === 'ANNULE'));
   const numero = (await prisma.facture.findUniqueOrThrow({ where: { id: fac } })).numero;
   assert.ok(!situation.avertissements.some((w: string) => /Paiement historique sans encaissement/.test(w) && w.includes(numero)), 'paiement annulé ≠ facture ambiguë');
   const list: any[] = await paiementsList.findAll();
