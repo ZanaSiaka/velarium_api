@@ -4,8 +4,8 @@ import { createHmac, randomBytes, timingSafeEqual } from 'crypto';
 import { isIP } from 'net';
 import type { Request, Response } from 'express';
 
-// In-memory limiter of the other sensitive routes (password reset/change, invitations). The login and OTP
-// routes are protected by the persistent AuthRateLimiter (D-03/D-08) instead (DEV-01.6d.2: `legacyOnly` removed).
+// In-memory limiter of the other sensitive routes (password change, invitations). The login, OTP (D-03/D-08)
+// and password recovery (RESET-02) routes use the persistent AuthRateLimiter instead.
 type Policy = { action: string; windowMs: number; ip: number; identity: number };
 const KEY = 'auth-rate-limit-v1';
 export const AuthRateLimit = (policy: Policy) => SetMetadata(KEY, policy);

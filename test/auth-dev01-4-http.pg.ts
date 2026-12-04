@@ -398,19 +398,21 @@ test('Révocation globale : changement de mot de passe, réinitialisation, désa
   for (const t of [t1, t2]) assert.equal((await probe(t)).status, 401);
   assert.equal(await db.authSession.count({ where: { userId: user.id, revokedReason: 'PASSWORD_CHANGED' } }), 2);
   // reset-password: sessions and pending challenges revoked; no session issued by the reset.
+  // RESET-02: a designated principal is required (never eligible), the route is attested and expiry follows the server clock.
+  const principal = await newUser(Role.AVOCAT);
+  await db.invitationAuthority.upsert({ where: { id: 'cabinet' }, create: { principalUserId: principal.id, designationReference: 'TEST-DEV-01-4' }, update: { principalUserId: principal.id } });
   const reset = await newUser();
   const t3 = await sessionFor(reset);
   const pending = await loginFor(reset);
   const token = randomBytes(32).toString('hex');
-  await db.passwordResetToken.create({ data: { identifier: reset.email, token: resetTokenFingerprint(token), expires: new Date(Date.now() + 3_600_000) } });
-  const r = await call(required, '/auth/reset-password', { body: { token, password: 'Reinitialise-3' }, attest: false });
+  await db.passwordResetToken.create({ data: { identifier: reset.email, token: resetTokenFingerprint(token), expires: new Date(clock.t + 10 * MIN) } });
+  const r = await call(required, '/auth/reset-password', { body: { token, password: 'Reinitialise-3' } });
   assert.equal(r.status, 200);
   assert.ok(!('accessToken' in r.body));
   assert.equal((await probe(t3)).status, 401);
   assert.equal((await call(required, '/auth/login/verify', { body: { challenge: pending.challenge, code: pending.code }, ip: pending.ip })).body.code, 'CHALLENGE_REVOKED');
   // deactivation by the principal (existing administration service, same transaction).
-  const principal = await newUser(Role.AVOCAT), target = await newUser();
-  await db.invitationAuthority.upsert({ where: { id: 'cabinet' }, create: { principalUserId: principal.id, designationReference: 'TEST-DEV-01-4' }, update: { principalUserId: principal.id } });
+  const target = await newUser();
   const t4 = await sessionFor(target);
   const waiting = await loginFor(target);
   await required.app.get(UserAdministrationService).deactivate(principal.id, target.id);

@@ -276,16 +276,27 @@ test('Invitation : activation réelle sans session (ni jeton ni cookie) ; la pre
   assert.deepEqual([login.status, login.body.status, 'accessToken' in login.body], [200, 'OTP_REQUIRED', false]);
 });
 
-test('Mot de passe oublié : comportement actuel préservé (503, aucun jeton) ; réinitialisation invalide sans session', async () => {
+test('Mot de passe oublié (RESET-02) : réponse générique attestée ; la demande et la réinitialisation n’ouvrent aucune session', async () => {
+  const { PasswordResetDispatcher } = require('../src/modules/auth/password-reset/password-reset-dispatcher');
   const user = await newUser();
-  const before = await db.passwordResetToken.count();
-  const forgot = await call(full, '/auth/forgot-password', { body: { email: user.email } });
-  assert.equal(forgot.status, 503);
-  assert.ok(!('accessToken' in (forgot.body ?? {})));
-  assert.equal(await db.passwordResetToken.count(), before, 'no reset token created');
-  const reset = await call(full, '/auth/reset-password', { body: { token: randomBytes(32).toString('hex'), password: 'Nouveau-secret-9' } });
-  assert.equal(reset.status, 400);
-  assert.equal(await db.authSession.count({ where: { userId: user.id } }), 0);
+  const savedWeb = process.env.WEB_URL;
+  process.env.WEB_URL = 'https://app.cabinet.test';
+  try {
+    assert.equal((await call(full, '/auth/forgot-password', { body: { email: user.email } })).status, 403, 'attestation required');
+    const forgot = await call(full, '/auth/forgot-password', { body: { email: user.email }, attest: true });
+    assert.equal(forgot.status, 200, forgot.text);
+    assert.ok(!('accessToken' in forgot.body));
+    await full.app.get(PasswordResetDispatcher).idle();
+    const mail = transport.sent.filter(m => m.recipientEmail === user.email).at(-1)!;
+    const token = /#token=([a-f0-9]{64})/.exec(mail.textContent)![1];
+    const done = await call(full, '/auth/reset-password', { body: { token, password: 'Nouveau-secret-9' }, attest: true });
+    assert.equal(done.status, 200, done.text);
+    assert.equal(done.headers.get('set-cookie'), null);
+    const invalid = await call(full, '/auth/reset-password', { body: { token: randomBytes(32).toString('hex'), password: 'Nouveau-secret-9' }, attest: true });
+    assert.equal(invalid.status, 400);
+    await full.app.get(PasswordResetDispatcher).idle();
+    assert.equal(await db.authSession.count({ where: { userId: user.id } }), 0);
+  } finally { if (savedWeb === undefined) delete process.env.WEB_URL; else process.env.WEB_URL = savedWeb; }
 });
 
 test('Google Calendar : le retour OAuth public ne crée jamais de session ni de cookie', async () => {

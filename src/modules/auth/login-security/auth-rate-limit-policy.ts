@@ -27,6 +27,10 @@ export const DEFAULT_AUTH_RATE_LIMITS: RateLimitTable = Object.freeze({
   CHALLENGE_CREATION_IP: { limit: 60, windowMs: 15 * MIN },
   OTP_VERIFY_IP: { limit: 150, windowMs: 15 * MIN },               // also counts status / abandon reads
   OTP_RESEND_IP: { limit: 60, windowMs: 15 * MIN },
+  // RESET-02 — password recovery
+  PASSWORD_RESET_REQUEST_ACCOUNT: { limit: 3, windowMs: 15 * MIN }, // per submitted identity, known or not
+  PASSWORD_RESET_REQUEST_IP: { limit: 10, windowMs: 15 * MIN },
+  PASSWORD_RESET_CONFIRM_IP: { limit: 20, windowMs: 15 * MIN },
 });
 
 export class AuthRateLimitConfigurationError extends Error {

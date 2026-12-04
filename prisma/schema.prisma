@@ -584,6 +584,9 @@ enum AuthSecurityEventType {
   SESSION_REVOKED
   LOGOUT
   SESSIONS_REVOKED_ALL
+  PASSWORD_RESET_REQUESTED    // RESET-02
+  PASSWORD_RESET_SEND_FAILED
+  PASSWORD_RESET_COMPLETED
 }
 
 // DEV-01.4 (D-03/D-08, validé) — portée d'une limite de débit persistante.
@@ -597,6 +600,9 @@ enum AuthRateLimitScope {
   CHALLENGE_CREATION_IP
   OTP_VERIFY_IP
   OTP_RESEND_IP
+  PASSWORD_RESET_REQUEST_ACCOUNT // RESET-02
+  PASSWORD_RESET_REQUEST_IP
+  PASSWORD_RESET_CONFIRM_IP
 }
 
 // DEV-01.4 — occurrences comptées par fenêtre glissante. keyTag = HMAC (clé OTP dérivée) de

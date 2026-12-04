@@ -4,6 +4,9 @@ import { PassportModule } from '@nestjs/passport';
 
 import { PrismaModule } from '../../prisma/prisma.module';
 import { AuthService } from './auth.service';
+import { LOGIN_OTP_EMAIL_TRANSPORT } from './login-security/login-otp-mailer';
+import { PasswordResetDispatcher } from './password-reset/password-reset-dispatcher';
+import { PASSWORD_RESET_EMAIL_TRANSPORT, PasswordResetService } from './password-reset/password-reset.service';
 import { AuthController } from './auth.controller';
 import { JwtStrategy } from './jwt.strategy';
 import { AuthRateLimitGuard } from './auth-rate-limit.guard';
@@ -24,6 +27,8 @@ import { Auth2faStartupCheck } from './two-factor/auth-2fa-startup.check';
     LoginSecurityModule,
   ],
   controllers: [AuthController],
-  providers: [AuthService, JwtStrategy, AuthRateLimitGuard, TwoFactorLoginService, ClientIpAttestationGuard, Auth2faStartupCheck],
+  providers: [AuthService, JwtStrategy, AuthRateLimitGuard, TwoFactorLoginService, ClientIpAttestationGuard, Auth2faStartupCheck,
+    // RESET-02 — password recovery: same Brevo transport as the login e-mails.
+    PasswordResetService, PasswordResetDispatcher, { provide: PASSWORD_RESET_EMAIL_TRANSPORT, useExisting: LOGIN_OTP_EMAIL_TRANSPORT }],
 })
 export class AuthModule {}

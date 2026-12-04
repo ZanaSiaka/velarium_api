@@ -5,6 +5,7 @@ import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Public } from '../../common/decorators/public.decorator';
 import { CurrentUser, CurrentUserPayload } from '../../common/decorators/current-user.decorator';
 import { AuthService } from './auth.service';
+import { PasswordResetService } from './password-reset/password-reset.service';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
@@ -19,7 +20,7 @@ import { TwoFactorLoginService } from './two-factor/two-factor-login.service';
 @Controller('auth')
 @UseFilters(AuthHttpExceptionFilter)
 export class AuthController {
-  constructor(private readonly authService: AuthService, private readonly twoFactor: TwoFactorLoginService) {}
+  constructor(private readonly authService: AuthService, private readonly twoFactor: TwoFactorLoginService, private readonly passwordReset: PasswordResetService) {}
 
   @Public()
   @Post('register')
@@ -91,25 +92,28 @@ export class AuthController {
     await this.twoFactor.logout(authorization);
   }
 
-  // ------------------------------------------------------------------ unchanged routes
+  // ------------------------------------------------------------------ RESET-02 — password recovery
+  // Attested client IP and persistent limits; the answer of the request never depends on the account.
 
   @Public()
   @HttpCode(200)
   @Post('forgot-password')
-  @UseGuards(AuthRateLimitGuard)
-  @AuthRateLimit({ action: 'forgot', windowMs: 900_000, ip: 10, identity: 3 })
-  forgotPassword(@Body() dto: ForgotPasswordDto) {
-    return this.authService.forgotPassword(dto);
+  @Header('Cache-Control', 'private, no-store')
+  @UseGuards(ClientIpAttestationGuard)
+  forgotPassword(@Body() dto: ForgotPasswordDto, @Req() request: AttestedRequest) {
+    return this.passwordReset.request(dto, request.attestedClientIp as string);
   }
 
   @Public()
   @HttpCode(200)
   @Post('reset-password')
-  @UseGuards(AuthRateLimitGuard)
-  @AuthRateLimit({ action: 'reset', windowMs: 900_000, ip: 20, identity: 5 })
-  resetPassword(@Body() dto: ResetPasswordDto) {
-    return this.authService.resetPassword(dto);
+  @Header('Cache-Control', 'private, no-store')
+  @UseGuards(ClientIpAttestationGuard)
+  resetPassword(@Body() dto: ResetPasswordDto, @Req() request: AttestedRequest) {
+    return this.passwordReset.confirm(dto, request.attestedClientIp as string);
   }
+
+  // ------------------------------------------------------------------ account routes
 
   @ApiBearerAuth()
   @Get('me')

@@ -33,7 +33,7 @@ import { Clock, LOGIN_SECURITY_CLOCK, systemClock } from './login-otp-policy';
     { provide: LoginOtpDeliveryService, useFactory: (challenges: LoginChallengeService, mailer: LoginOtpMailer, clock: Clock) => new LoginOtpDeliveryService(challenges, mailer, clock),
       inject: [LoginChallengeService, LoginOtpMailer, LOGIN_SECURITY_CLOCK] },
   ],
-  exports: [LOGIN_SECURITY_CLOCK, LoginOtpCrypto, LoginOtpMailer, LoginOtpDeliveryService,
+  exports: [LOGIN_SECURITY_CLOCK, BrevoSettings, LOGIN_OTP_EMAIL_TRANSPORT, LoginOtpCrypto, LoginOtpMailer, LoginOtpDeliveryService,
     LoginChallengeService, AuthSessionService, AuthRateLimiter],
 })
 export class LoginSecurityModule {}

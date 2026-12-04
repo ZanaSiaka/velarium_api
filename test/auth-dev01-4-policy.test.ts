@@ -80,6 +80,10 @@ test('Seuils D-03 / D-08 par défaut (décisions validées)', () => {
   assert.deepEqual(t.CHALLENGE_CREATION_IP, { limit: 60, windowMs: 15 * MIN });
   assert.deepEqual(t.OTP_VERIFY_IP, { limit: 150, windowMs: 15 * MIN });
   assert.deepEqual(t.OTP_RESEND_IP, { limit: 60, windowMs: 15 * MIN });
+  // RESET-02 — password recovery
+  assert.deepEqual(t.PASSWORD_RESET_REQUEST_ACCOUNT, { limit: 3, windowMs: 15 * MIN });
+  assert.deepEqual(t.PASSWORD_RESET_REQUEST_IP, { limit: 10, windowMs: 15 * MIN });
+  assert.deepEqual(t.PASSWORD_RESET_CONFIRM_IP, { limit: 20, windowMs: 15 * MIN });
   assert.equal(maxRateLimitWindowMs(t), 60 * MIN);
   assert.ok(Object.isFrozen(t));
 });
