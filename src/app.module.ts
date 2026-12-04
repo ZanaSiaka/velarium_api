@@ -24,6 +24,7 @@ import { RolesGuard } from './common/guards/roles.guard';
 import { PaiementsModule } from './modules/paiements/paiements.module';
 import { FinanceModule } from './modules/finance/finance.module';
 import { GoogleCalendarModule } from './modules/google-calendar/google-calendar.module';
+import { InternalCronModule } from './modules/internal/internal-cron.module';
 @Module({
   imports: [
     SanctionsModule,
@@ -48,6 +49,8 @@ import { GoogleCalendarModule } from './modules/google-calendar/google-calendar.
     PaiementsModule,
     FinanceModule,
     GoogleCalendarModule,
+    // DEPLOY-02 — scheduled passes (secured by CRON_SECRET); no permanent worker on Vercel.
+    InternalCronModule,
   ],
 
   controllers: [AppController],

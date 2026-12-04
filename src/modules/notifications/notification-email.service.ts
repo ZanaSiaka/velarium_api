@@ -1,4 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { waitUntil } from '@vercel/functions';
+import { isVercel } from '../../config/hosting';
 import { Prisma, TypeNotification } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { BrevoSettings, isSimpleEmail } from '../../common/mail/brevo-settings';
@@ -67,13 +69,23 @@ export class NotificationEmailService {
 
   private readonly inFlight = new Set<Promise<unknown>>();
 
-  /** Fire-and-forget after the commit: never throws, never delays the HTTP response. */
+  /**
+   * After the commit: never throws, never delays the HTTP response.
+   * Local / long-running host: fire-and-forget (setImmediate). Vercel: the delivery is handed to waitUntil, so the platform
+   * keeps the function alive until it finishes (a frozen function would lose a bare promise). Either way the outbox row is
+   * already persisted: if this attempt is lost, the scheduled pass (/internal/cron/notifications) takes it over.
+   */
   schedule(ids: readonly string[]): void {
     const unique = [...new Set(ids)];
-    const run = setImmediate(() => {
+    const start = (): Promise<unknown> => {
       const task: Promise<unknown> = this.deliver(unique).catch(() => undefined).finally(() => this.inFlight.delete(task));
       this.inFlight.add(task);
-    });
+      return task;
+    };
+    if (isVercel()) {
+      try { waitUntil(Promise.resolve().then(start)); return; } catch { /* no request context: fall through */ }
+    }
+    const run = setImmediate(start);
     run.unref?.();
   }
 

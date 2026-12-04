@@ -14,5 +14,7 @@ import { InvitationDeliveryWorker } from './invitation-delivery.worker';
 // is exported. No controller, webhook, scheduler or lifecycle hook: nothing runs at module init.
 @Module({ imports: [PrismaModule],
   providers: [InvitationSettings, InvitationDeliveryKeyring, InvitationDeliveryOpener, InvitationDeliveryProcessor,
-    BrevoSettings, { provide: INVITATION_EMAIL_TRANSPORT, useClass: BrevoInvitationTransport }, InvitationDeliveryWorker] })
+    BrevoSettings, { provide: INVITATION_EMAIL_TRANSPORT, useClass: BrevoInvitationTransport }, InvitationDeliveryWorker],
+  // DEPLOY-02 — only the worker is exported (scheduled one-pass endpoint). Decryption and transport stay private.
+  exports: [InvitationDeliveryWorker] })
 export class InvitationDeliveryWorkerModule {}

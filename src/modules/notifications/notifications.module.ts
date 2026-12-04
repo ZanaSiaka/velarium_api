@@ -22,6 +22,7 @@ import { NotificationEmailSweeper } from './notification-email.sweeper';
     NotificationEmailSweeper,
     NotificationsService,
   ],
-  exports: [NotificationsService],
+  // DEPLOY-02 — the scheduled pass (InternalCronModule) runs the outbox sweep explicitly.
+  exports: [NotificationsService, NotificationEmailService],
 })
 export class NotificationsModule {}

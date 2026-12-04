@@ -142,9 +142,9 @@ test('PG — permissions : seul le responsable principal (vérifié en base) ; a
   assert.deepEqual(await counts(), before);
   // First filter on the routes + no mutation / deletion route exists.
   const controller = readFileSync('src/modules/users/user-contracts.controller.ts', 'utf8');
-  assert.equal((controller.match(/@Roles\(Role\.AVOCAT\)/g) ?? []).length, 3);
+  assert.equal((controller.match(/@Roles\(Role\.AVOCAT\)/g) ?? []).length, 4); // DEPLOY-02 : liste, envoi, confirmation, accès
   assert.ok(!/@(Delete|Patch|Put)\(/.test(controller), 'ni suppression ni modification');
-  assert.equal((controller.match(/@(Get|Post)\(/g) ?? []).length, 3);
+  assert.equal((controller.match(/@(Get|Post)\(/g) ?? []).length, 4);
 });
 
 test('PG — isolation des documents ordinaires : espace réservé, circuits génériques refusés, clés invalides refusées, ajout seulement en base', async () => {
@@ -242,5 +242,5 @@ test('PG — isolation sur tous les circuits existants : pièces administratives
   }
   assert.ok(source.includes('key.startsWith(USER_CONTRACT_PREFIX)'));
   // Only the dedicated methods accept a contract key, and only a strict contract key.
-  assert.equal([...source.matchAll(/this\.contractKey\(/g)].length, 3);
+  assert.equal([...source.matchAll(/this\.contractKey\(/g)].length, 4); // put, lecture signée, copie, purge d’un objet non enregistré
 });

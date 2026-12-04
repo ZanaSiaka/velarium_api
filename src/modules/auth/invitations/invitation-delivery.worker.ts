@@ -75,7 +75,7 @@ export class InvitationDeliveryWorker {
   }
 
   /** Loop until `signal` aborts. An in-flight send is never aborted by shutdown (that would be ambiguous). */
-  async run(signal: AbortSignal, options: Readonly<{ once?: boolean }> = {}) {
+  async run(signal: AbortSignal, options: Readonly<{ once?: boolean; deadline?: number }> = {}) {
     this.assertConfiguration();
     const { pollSeconds, batchSize } = this.settings.worker();
     this.logger.log('Invitation delivery worker started.');
@@ -83,7 +83,7 @@ export class InvitationDeliveryWorker {
       const counts: Record<string, number> = {};
       try {
         const m = await this.maintenance();
-        for (let i = 0; i < batchSize && !signal.aborted; i++) {
+        for (let i = 0; i < batchSize && !signal.aborted && (options.deadline === undefined || Date.now() < options.deadline); i++) {
           const result = await this.processOne();
           counts[result] = (counts[result] ?? 0) + 1;
           if (result === 'EMPTY') break;

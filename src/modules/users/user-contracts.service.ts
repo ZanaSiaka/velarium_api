@@ -4,6 +4,7 @@ import { Prisma } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { S3Service } from '../../common/s3/s3.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
+import { assertStoredSize, newUploadId, signUploadClaim, verifyUploadClaim } from '../../common/storage/direct-upload';
 import { InvitationAuthorizationService } from '../auth/invitations/invitation-authorization.service';
 
 // DEV-09 — contrats PDF des utilisateurs. Gestion réservée au responsable principal (vérifié en base, aucun accès
@@ -71,24 +72,96 @@ export class UserContractsService {
     return this.prisma.contratUtilisateurDocument.findMany({ where: { userId }, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], select: PUBLIC_SELECT });
   }
 
+  /** Buffered upload (local tools and tests). The hosted application uses prepareUpload / confirmUpload. */
   async upload(actorId: string | undefined, userId: string, input: { intitule?: unknown }, file: ContractUpload | undefined) {
     await this.authorize(actorId, userId);
     const intitule = cleanContractTitle(input?.intitule);
     assertRealPdf(file);
+    const key = `user-contracts/v1/${userId}/${randomUUID()}.pdf`;
+    return this.register(actorId!, userId, intitule, file.buffer, key, async () => {
+      try { await this.s3.putUserContract(key, file.buffer); }
+      catch { throw new ServiceUnavailableException('Stockage des contrats momentanément indisponible.'); }
+    });
+  }
+
+  /**
+   * DEPLOY-02 step 1 — the principal announces a contract (title, size). The server fixes everything that matters
+   * (owner, title, size, temporary key, one-time marker) in a signed claim and returns a short signed PUT URL of the
+   * TEMPORARY object only. Nothing is recorded yet.
+   */
+  async prepareUpload(actorId: string | undefined, userId: string, input: { intitule?: unknown; taille?: unknown }) {
+    await this.authorize(actorId, userId);
+    const intitule = cleanContractTitle(input?.intitule);
+    const taille = input?.taille;
+    if (typeof taille !== 'number' || !Number.isSafeInteger(taille) || taille < CONTRACT_MIN_BYTES || taille > CONTRACT_MAX_BYTES) {
+      throw new BadRequestException(typeof taille === 'number' && taille > CONTRACT_MAX_BYTES ? 'Le fichier dépasse la taille maximale de 10 Mo.' : 'Taille de fichier invalide.');
+    }
+    const id = newUploadId();
+    const key = `user-contracts-tmp/v1/${userId}/${id}.pdf`;
+    const marker = `user-contracts-tmp/v1/done/${id}`;
+    let uploadUrl: string;
+    try { uploadUrl = await this.s3.getUserContractUploadUrl(key, taille); }
+    catch { throw new ServiceUnavailableException('Stockage des contrats momentanément indisponible.'); }
+    const uploadToken = signUploadClaim({ purpose: 'user-contract', actorId: actorId!, subjectId: userId, key, marker, mime: 'application/pdf', size: taille, data: { intitule } });
+    return { uploadUrl, uploadToken, headers: { 'Content-Type': 'application/pdf', 'If-None-Match': '*' }, expiresIn: 300, tailleMax: CONTRACT_MAX_BYTES };
+  }
+
+  /**
+   * DEPLOY-02 step 2 — the server reads the temporary object back (size, REAL PDF content, SHA-256, duplicate), consumes
+   * the one-time marker, copies the object to its confirmed key and records it (append-only, journalised). An invalid,
+   * abandoned or replayed upload never reaches a confirmed key.
+   */
+  async confirmUpload(actorId: string | undefined, userId: string, input: { uploadToken?: unknown }) {
+    await this.authorize(actorId, userId);
+    const claim = verifyUploadClaim(input?.uploadToken, { purpose: 'user-contract', actorId: actorId!, subjectId: userId });
+    const discard = () => this.s3.deleteUserContractTmp(claim.key).catch(() => this.logger.warn(`Envoi temporaire de contrat à purger : ${claim.key}`));
+    let stored: { buffer: Buffer; size: number };
+    try { stored = await this.s3.readUserContractTmp(claim.key, CONTRACT_MAX_BYTES); }
+    catch (error) {
+      const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+      if (error instanceof RangeError) { await discard(); throw new BadRequestException('Le fichier dépasse la taille maximale de 10 Mo.'); }
+      if (status === 404 || (error as { name?: string })?.name === 'NotFound') throw new NotFoundException('Fichier non reçu : relancez l’envoi.');
+      throw new ServiceUnavailableException('Stockage des contrats momentanément indisponible.');
+    }
+    const file: ContractUpload = { buffer: stored.buffer, size: stored.size };
+    try { assertStoredSize(claim, stored.size); assertRealPdf(file); }
+    catch (error) { await discard(); throw error; }
+    const intitule = cleanContractTitle(claim.data.intitule);
     const hash = createHash('sha256').update(file.buffer).digest('hex');
+    if (await this.prisma.contratUtilisateurDocument.findUnique({ where: { userId_empreinteSha256: { userId, empreinteSha256: hash } }, select: { id: true } })) {
+      await discard();
+      throw new ConflictException('Ce fichier a déjà été importé pour cet utilisateur.');
+    }
+    // Atomic and one-time: a second confirmation (replayed token, reused upload URL) can neither add nor replace anything.
+    let first: boolean;
+    try { first = await this.s3.claimUserContractMarker(claim.marker); }
+    catch { throw new ServiceUnavailableException('Stockage des contrats momentanément indisponible.'); }
+    // Consumed claim: nothing is confirmed. The temporary object is NOT deleted here (the winning confirmation may still be
+    // copying it); anything written to the temporary key afterwards is purged by the maintenance cron.
+    if (!first) throw new ConflictException('Cet envoi a déjà été confirmé.');
+    const key = `user-contracts/v1/${userId}/${randomUUID()}.pdf`;
+    try {
+      return await this.register(actorId!, userId, intitule, file.buffer, key, async () => {
+        try { await this.s3.copyUserContractFromTmp(claim.key, key); }
+        catch { throw new ServiceUnavailableException('Stockage des contrats momentanément indisponible.'); }
+      });
+    } finally { await discard(); }
+  }
+
+  /** Records a stored contract (append-only) and journals it; removes the stored object if the recording fails. */
+  private async register(actorId: string, userId: string, intitule: string, buffer: Buffer, key: string, place: () => Promise<void>) {
+    const hash = createHash('sha256').update(buffer).digest('hex');
     if (await this.prisma.contratUtilisateurDocument.findUnique({ where: { userId_empreinteSha256: { userId, empreinteSha256: hash } }, select: { id: true } })) {
       throw new ConflictException('Ce fichier a déjà été importé pour cet utilisateur.');
     }
-    const key = `user-contracts/v1/${userId}/${randomUUID()}.pdf`;
-    try { await this.s3.putUserContract(key, file.buffer); }
-    catch { throw new ServiceUnavailableException('Stockage des contrats momentanément indisponible.'); }
+    await place();
     try {
       return await this.prisma.$transaction(async tx => {
         const row = await tx.contratUtilisateurDocument.create({
-          data: { userId, intitule, nomFichier: displayFilename(intitule), cleStockage: key, taille: file.buffer.length, empreinteSha256: hash, createdById: actorId! },
+          data: { userId, intitule, nomFichier: displayFilename(intitule), cleStockage: key, taille: buffer.length, empreinteSha256: hash, createdById: actorId },
           select: PUBLIC_SELECT,
         });
-        await this.activityLog.log({ userId: actorId!, action: 'CONTRAT_UTILISATEUR_AJOUTE', entityType: 'User', entityId: userId,
+        await this.activityLog.log({ userId: actorId, action: 'CONTRAT_UTILISATEUR_AJOUTE', entityType: 'User', entityId: userId,
           metadata: { contratId: row.id, intitule, taille: row.taille } }, tx);
         return row;
       });

@@ -5,10 +5,17 @@ import {
   GetObjectCommand,
   HeadObjectCommand,
   DeleteObjectCommand,
+  CopyObjectCommand,
+  ListObjectsV2Command,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 export const USER_CONTRACT_PREFIX = 'user-contracts/';
+/** DEPLOY-02 — private temporary zone of the direct uploads (never signed by the generic circuits). */
+export const USER_CONTRACT_TMP_PREFIX = 'user-contracts-tmp/';
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const USER_CONTRACT_TMP_KEY = new RegExp('^user-contracts-tmp/v1/[A-Za-z0-9]+/' + UUID + '\\.pdf$');
+const USER_CONTRACT_MARKER_KEY = new RegExp('^user-contracts-tmp/v1/done/' + UUID + '$');
 const USER_CONTRACT_KEY = /^user-contracts\/v1\/[A-Za-z0-9]+\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.pdf$/;
 
 // Client S3-compatible générique : fonctionne avec AWS S3 (laisser
@@ -19,7 +26,7 @@ export class S3Service {
   private assertGenericKey(key: string) {
     if (key.startsWith('sanctions-private/')) throw new ForbiddenException('Pièce accessible uniquement par son module dédié.');
     // DEV-09 — contrats utilisateurs : espace réservé, jamais signé par les circuits de documents ordinaires.
-    if (key.startsWith(USER_CONTRACT_PREFIX)) throw new ForbiddenException('Contrat accessible uniquement par son module dédié.');
+    if (key.startsWith(USER_CONTRACT_PREFIX) || key.startsWith(USER_CONTRACT_TMP_PREFIX)) throw new ForbiddenException('Contrat accessible uniquement par son module dédié.');
   }
   private assertLegacyKey(key: string) {
     this.assertGenericKey(key);
@@ -129,6 +136,80 @@ export class S3Service {
       Bucket: this.bucket, Key: this.contractKey(key),
       ResponseContentType: 'application/pdf', ResponseContentDisposition: disposition, ResponseCacheControl: 'private, no-store',
     }), { expiresIn: 300 });
+  }
+
+  // ------------------------------------------------ DEPLOY-02 : envoi direct (zone temporaire privée)
+  private tmpKey(key: string) {
+    if (!USER_CONTRACT_TMP_KEY.test(key)) throw new ForbiddenException('Clé d’envoi temporaire invalide.');
+    return key;
+  }
+  private markerKey(key: string) {
+    if (!USER_CONTRACT_MARKER_KEY.test(key)) throw new ForbiddenException('Clé de marqueur invalide.');
+    return key;
+  }
+
+  /** Signed PUT (5 min) of the TEMPORARY object only: exact size, PDF type, never overwrites (If-None-Match). */
+  getUserContractUploadUrl(tmpKey: string, size: number) {
+    return getSignedUrl(this.client, new PutObjectCommand({
+      Bucket: this.bucket, Key: this.tmpKey(tmpKey), ContentType: 'application/pdf', ContentLength: size, IfNoneMatch: '*',
+    }), { expiresIn: 300, signableHeaders: new Set(['content-type', 'content-length', 'if-none-match']) });
+  }
+
+  /** Reads the temporary object, bounded: refuses anything above `maxBytes` even if the metadata lies. */
+  async readUserContractTmp(tmpKey: string, maxBytes: number): Promise<{ buffer: Buffer; size: number }> {
+    const key = this.tmpKey(tmpKey);
+    const head = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
+    if ((head.ContentLength ?? maxBytes + 1) > maxBytes) throw new RangeError('too large');
+    const object = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const bytes of object.Body as AsyncIterable<Uint8Array>) {
+      size += bytes.length;
+      if (size > maxBytes) throw new RangeError('too large');
+      chunks.push(Buffer.from(bytes));
+    }
+    return { buffer: Buffer.concat(chunks), size };
+  }
+
+  async copyUserContractFromTmp(tmpKey: string, finalKey: string) {
+    await this.client.send(new CopyObjectCommand({
+      Bucket: this.bucket, Key: this.contractKey(finalKey), CopySource: `${this.bucket}/${this.tmpKey(tmpKey)}`,
+      ContentType: 'application/pdf', MetadataDirective: 'REPLACE', CacheControl: 'private, no-store',
+    }));
+  }
+
+  async deleteUserContractTmp(tmpKey: string) {
+    await this.deleteStoredObject(this.tmpKey(tmpKey));
+  }
+
+  /** One-time marker: true when THIS call created it, false when it already existed (claim already consumed). */
+  async claimUserContractMarker(markerKey: string): Promise<boolean> {
+    try {
+      await this.client.send(new PutObjectCommand({ Bucket: this.bucket, Key: this.markerKey(markerKey), Body: '', IfNoneMatch: '*' }));
+      return true;
+    } catch (error) {
+      const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+      if (status === 412 || (error as { name?: string })?.name === 'PreconditionFailed') return false;
+      throw error;
+    }
+  }
+
+  /** Deletes temporary objects and spent markers older than `olderThanMs`; bounded per call. */
+  async purgeExpiredUserContractUploads(olderThanMs: number, now = Date.now(), limit = 500): Promise<number> {
+    let removed = 0;
+    let token: string | undefined;
+    do {
+      const page = await this.client.send(new ListObjectsV2Command({ Bucket: this.bucket, Prefix: USER_CONTRACT_TMP_PREFIX, ContinuationToken: token, MaxKeys: 200 }));
+      for (const object of page.Contents ?? []) {
+        if (removed >= limit) return removed;
+        if (!object.Key || !object.LastModified || now - object.LastModified.getTime() < olderThanMs) continue;
+        if (!USER_CONTRACT_TMP_KEY.test(object.Key) && !USER_CONTRACT_MARKER_KEY.test(object.Key)) continue;
+        await this.deleteStoredObject(object.Key);
+        removed += 1;
+      }
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token);
+    return removed;
   }
 
   /** Compensation d'un envoi dont l'enregistrement a échoué (objet orphelin) : jamais un contrat enregistré. */

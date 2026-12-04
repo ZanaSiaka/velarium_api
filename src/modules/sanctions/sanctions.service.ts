@@ -4,8 +4,9 @@ import { validateSync } from 'class-validator';
 import { createHash, randomUUID } from 'crypto';
 import { ActionSanction, EtatMesureSanction as Etat, QualificationSanction as Qualification, Prisma, Role } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
-import { CreatePersonneSuivieDto, CreateSanctionDto, DepotSanctionPieceDto, LienDossierPersonneDto, ListeSanctionsDto, PageSanctionsDto, PatchPersonneSuivieDto, PatchSanctionDto, RecherchePersonnesDto, TransitionSanctionDto } from './sanctions.dto';
-import { SANCTION_MAX_FILE, SANCTION_PREFIX, SanctionFile, SanctionsStorageService } from './sanctions-storage.service';
+import { ConfirmSanctionPieceDto, CreatePersonneSuivieDto, CreateSanctionDto, DepotSanctionPieceDto, PrepareSanctionPieceDto, LienDossierPersonneDto, ListeSanctionsDto, PageSanctionsDto, PatchPersonneSuivieDto, PatchSanctionDto, RecherchePersonnesDto, TransitionSanctionDto } from './sanctions.dto';
+import { SANCTION_MAX_FILE, SANCTION_PREFIX, SANCTION_TMP_PREFIX, SanctionFile, SanctionsStorageService } from './sanctions-storage.service';
+import { assertStoredSize, newUploadId, signUploadClaim, verifyUploadClaim } from '../../common/storage/direct-upload';
 
 const PERSON = { id: true, nature: true, nom: true, identifiantType: true, identifiantValeur: true, justificationIdentite: true, identiteVerifieeAt: true, identiteVerifieeParId: true, clientId: true, createdById: true, version: true, createdAt: true, updatedAt: true } satisfies Prisma.PersonneSuivieSelect;
 const SIGNAL = { id: true, personneId: true, qualification: true, etatMesure: true, type: true, source: true, sourceUrl: true, autorite: true, referenceDecision: true, description: true, dateDecision: true, dateDecisionApplicable: true, motifDateDecisionAbsente: true, dateDebut: true, dateFin: true, createdById: true, verifiedById: true, verifiedAt: true, justificatifId: true, version: true, createdAt: true, updatedAt: true } satisfies Prisma.SignalementSanctionSelect;
@@ -288,7 +289,12 @@ export class SanctionsService {
     await this.assertAccess(userId); const dto = this.dto(DepotSanctionPieceDto, input); const file = this.checkFile(upload);
     const before = await this.signal(this.prisma, id); this.version(before, dto.version);
     const key = SANCTION_PREFIX + randomUUID();
-    await this.query(() => this.storage.put(key, file));
+    return this.persistPiece(userId, id, dto, file, key, () => this.query(() => this.storage.put(key, file)));
+  }
+
+  /** Verifies the stored bytes, then records the proof and its history in ONE private transaction (shared by both flows). */
+  private async persistPiece(userId: string, id: string, dto: { version: number; motif: string; referenceSource: string }, file: SanctionFile, key: string, place: () => Promise<unknown>) {
+    await place();
     try {
       // Read back the stored bytes before persisting a proof, never trust browser metadata alone.
       const stored = await this.query(() => this.storage.read(key));
@@ -309,6 +315,55 @@ export class SanctionsService {
       }
       throw error;
     }
+  }
+
+  /**
+   * DEPLOY-02 step 1 — announce a justificatif. The server validates the business fields, the signalement, the version,
+   * the type and the size, fixes them in a signed claim and returns a short signed PUT URL of the TEMPORARY private object.
+   */
+  async prepareUpload(userId: string, id: string, input: PrepareSanctionPieceDto) {
+    await this.assertAccess(userId); const dto = this.dto(PrepareSanctionPieceDto, input);
+    if (!['application/pdf', 'image/png', 'image/jpeg'].includes(dto.mimeType) || dto.taille < 8 || dto.taille > SANCTION_MAX_FILE) bad('Justificatif PDF, PNG ou JPEG de 5 Mio maximum requis.');
+    const before = await this.signal(this.prisma, id); this.version(before, dto.version);
+    const uploadId = newUploadId();
+    const key = SANCTION_TMP_PREFIX + uploadId;
+    const uploadUrl = await this.storage.presignUpload(key, dto.mimeType, dto.taille);
+    const uploadToken = signUploadClaim({ purpose: 'sanction-piece', actorId: userId, subjectId: id, key, marker: SANCTION_TMP_PREFIX + 'done/' + uploadId, mime: dto.mimeType, size: dto.taille,
+      data: { version: dto.version, motif: dto.motif, referenceSource: dto.referenceSource } });
+    return { uploadUrl, uploadToken, headers: { 'Content-Type': dto.mimeType, 'If-None-Match': '*' }, expiresIn: 300 };
+  }
+
+  /**
+   * DEPLOY-02 step 2 — read the temporary object back (size, signature of the REAL format, SHA-256), consume the one-time
+   * marker, copy to the confirmed private key and record the proof. Invalid or replayed uploads never become a proof.
+   */
+  async confirmUpload(userId: string, id: string, input: ConfirmSanctionPieceDto) {
+    await this.assertAccess(userId); const dto = this.dto(ConfirmSanctionPieceDto, input);
+    const claim = verifyUploadClaim(dto.uploadToken, { purpose: 'sanction-piece', actorId: userId, subjectId: id });
+    const discard = async () => { try { await this.storage.removeTmp(claim.key); } catch { /* purged by the maintenance cron */ } };
+    let read: { buffer: Buffer; size: number; mimeType: string | undefined };
+    try { read = await this.storage.readTmp(claim.key); }
+    catch (error) {
+      const status = (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode;
+      if (error instanceof RangeError) { await discard(); bad('Justificatif requis, de 5 Mio maximum.'); }
+      if (status === 404 || (error as { name?: string })?.name === 'NotFound') throw new NotFoundException('Justificatif non reçu : relancez l’envoi.');
+      throw new ServiceUnavailableException('Stockage du justificatif indisponible.');
+    }
+    const file: SanctionFile = { buffer: read.buffer, size: read.size, mimetype: claim.mime };
+    try {
+      assertStoredSize(claim, read.size);
+      if (read.mimeType !== undefined && read.mimeType !== claim.mime) bad('Le type du justificatif ne correspond pas à l’annonce.');
+      this.checkFile(file);
+    } catch (error) { await discard(); throw error; }
+    const business = { version: Number(claim.data.version), motif: String(claim.data.motif), referenceSource: String(claim.data.referenceSource) };
+    const before = await this.signal(this.prisma, id); this.version(before, business.version);
+    let first: boolean;
+    try { first = await this.storage.claimMarker(claim.marker); } catch { throw new ServiceUnavailableException('Stockage du justificatif indisponible.'); }
+    if (!first) throw new ConflictException('Cet envoi a déjà été confirmé.');
+    const key = SANCTION_PREFIX + randomUUID();
+    try {
+      return await this.persistPiece(userId, id, business, file, key, () => this.query(() => this.storage.copyFromTmp(claim.key, key, claim.mime)));
+    } finally { await discard(); }
   }
   async listPieces(userId: string, id: string, input: PageSanctionsDto) {
     await this.assertAccess(userId); const dto = this.dto(PageSanctionsDto, input); await this.signal(this.prisma, id);

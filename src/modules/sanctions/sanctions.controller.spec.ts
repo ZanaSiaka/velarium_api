@@ -18,7 +18,7 @@ const routes: [string,string][] = [
   ['get','/personnes-suivies/person/dossiers'], ['post','/personnes-suivies/person/dossiers'],
   ['get','/personnes-suivies/person/historique'],
   ['get','/sanctions/signal'], ['patch','/sanctions/signal'], ['post','/sanctions/signal/transitions'],
-  ['get','/sanctions/signal/historique'], ['get','/sanctions/signal/pieces'], ['post','/sanctions/signal/pieces'],
+  ['get','/sanctions/signal/historique'], ['get','/sanctions/signal/pieces'], ['post','/sanctions/signal/pieces/envoi'], ['post','/sanctions/signal/pieces/confirmation'],
   ['get','/sanctions/signal/pieces/piece/contenu'],
 ];
 describe('P3.1 all HTTP routes require an active lawyer (mock database)', () => {
@@ -75,21 +75,22 @@ describe('P3.1 all HTTP routes require an active lawyer (mock database)', () => 
     await call('post','/personnes-suivies/' + p.id + '/sanctions').set('x-test-session','1').send({ type:'Type', source:'Source', description:'Faits', qualification:'CONFIRMEE' }).expect(400);
     await call('patch','/sanctions/any').set('x-test-session','1').send({ version:1, motif:'Correction motivée', qualification:'CONFIRMEE' }).expect(400);
   });
-  it('validates multipart proof metadata and types without calling storage', async () => {
+  it('validates the direct-upload announcement (DEPLOY-02) without signing any storage URL', async () => {
     const p = await service.createPersonne('avocat',{ nature:'PHYSIQUE', nom:'Nom' });
     const s = await service.createSignalement('avocat',p.id,{ type:'Type', source:'Source', description:'Faits' });
-    await call('post','/sanctions/' + s.id + '/pieces').set('x-test-session','1')
-      .field('version','1').field('motif','Dépôt motivé').field('referenceSource','Document 01')
-      .attach('file', Buffer.from('<html>bad</html>'), {filename:'fake.pdf', contentType:'text/html'}).expect(400);
-    expect(f.storage.put).not.toHaveBeenCalled();
+    f.storage.presignUpload = jest.fn();
+    await call('post','/sanctions/' + s.id + '/pieces/envoi').set('x-test-session','1')
+      .send({ version:1, motif:'Dépôt motivé', referenceSource:'Document 01', mimeType:'text/html', taille:100 }).expect(400);
+    await call('post','/sanctions/' + s.id + '/pieces/envoi').set('x-test-session','1')
+      .send({ version:1, motif:'Dépôt motivé', referenceSource:'Document 01', mimeType:'application/pdf', taille:100, storageKey:'x' }).expect(400);
+    expect(f.storage.presignUpload).not.toHaveBeenCalled();
   });
   it('streams private proof bytes with no-store, attachment and nosniff, without exposing a signed URL', async () => {
     const p = await service.createPersonne('avocat',{ nature:'PHYSIQUE', nom:'Nom' });
     const s = await service.createSignalement('avocat',p.id,{ type:'Type', source:'Source', description:'Faits' });
     const file = Buffer.from('%PDF-1.7\nprivate test');
-    const uploaded = await call('post','/sanctions/' + s.id + '/pieces').set('x-test-session','1')
-      .field('version','1').field('motif','Dépôt motivé').field('referenceSource','Document 01')
-      .attach('file',file,{ filename:'decision.pdf', contentType:'application/pdf' }).expect(201);
+    // The proof is deposited through the service (the HTTP deposit is now the direct-upload pair envoi / confirmation).
+    const uploaded = { body: await service.uploadPiece('avocat', s.id, { version:1, motif:'Dépôt motivé', referenceSource:'Document 01' }, { buffer:file, size:file.length, mimetype:'application/pdf' }) };
     expect(uploaded.body.piece).not.toHaveProperty('storageKey');
     const res = await call('get','/sanctions/' + s.id + '/pieces/' + uploaded.body.piece.id + '/contenu').set('x-test-session','1').expect(200);
     expect(res.headers['cache-control']).toBe('private, no-store'); expect(res.headers['x-content-type-options']).toBe('nosniff');

@@ -1,4 +1,5 @@
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { isHosted } from '../../config/hosting';
 import { NotificationEmailService } from './notification-email.service';
 import { NOTIFICATION_EMAIL_POLICY } from './notification.contracts';
 
@@ -18,7 +19,8 @@ export class NotificationEmailSweeper implements OnModuleInit, OnModuleDestroy {
   constructor(private readonly email: NotificationEmailService) {}
 
   onModuleInit(): void {
-    if (process.env.NOTIFICATIONS_EMAIL_SWEEPER === 'off' || process.env.NODE_ENV === 'test') return;
+    // DEPLOY-02 — no permanent timer on a hosted (serverless) environment: the scheduled pass does the sweep.
+    if (process.env.NOTIFICATIONS_EMAIL_SWEEPER === 'off' || process.env.NODE_ENV === 'test' || isHosted()) return;
     this.first = setTimeout(() => void this.tick(), NOTIFICATION_EMAIL_POLICY.firstSweepDelayMs);
     this.timer = setInterval(() => void this.tick(), NOTIFICATION_EMAIL_POLICY.sweepIntervalMs);
     this.first.unref?.();

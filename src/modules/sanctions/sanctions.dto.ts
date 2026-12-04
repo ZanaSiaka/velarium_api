@@ -58,6 +58,19 @@ export class TransitionSanctionDto extends PartialType(PickType(CreateSanctionDt
   @IsOptional() @IsEnum(EtatMesureSanction) etatMesure?: EtatMesureSanction;
   @IsOptional() @IsString() @Matches(/\S/) @MaxLength(200) justificatifId?: string;
 }
+/** DEPLOY-02 — announcement of a justificatif (direct upload): same business fields as the deposit + file facts. */
+export class PrepareSanctionPieceDto {
+  @Type(() => Number) @IsInt() @Min(1) version: number;
+  @IsString() @Matches(/\S/) @MinLength(8) @MaxLength(2000) motif: string;
+  @IsString() @Matches(/\S/) @MinLength(3) @MaxLength(500) referenceSource: string;
+  @IsString() @MaxLength(100) mimeType: string;
+  @Type(() => Number) @IsInt() @Min(8) taille: number;
+}
+
+export class ConfirmSanctionPieceDto {
+  @IsString() @MaxLength(8192) uploadToken: string;
+}
+
 export class DepotSanctionPieceDto {
   @Type(() => Number) @IsInt() @Min(1) version: number;
   @IsString() @Matches(/\S/) @MinLength(8) @MaxLength(2000) motif: string;

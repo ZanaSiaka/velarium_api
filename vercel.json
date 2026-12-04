@@ -1,0 +1,12 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npm run build",
+  "installCommand": "npm ci",
+  "regions": ["iad1"],
+  "functions": {
+    "src/main.ts": {
+      "maxDuration": 60,
+      "includeFiles": "{node_modules/pdfkit/js/data/**,src/assets/**,dist/src/assets/**}"
+    }
+  }
+}

@@ -1,13 +1,11 @@
-import { Body, CallHandler, Controller, ExecutionContext, Get, Header, Injectable, NestInterceptor, Param, Patch, Post, Query, StreamableFile, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
-import { FileInterceptor } from '@nestjs/platform-express';
-import { ApiBearerAuth, ApiConsumes, ApiTags } from '@nestjs/swagger';
+import { Body, CallHandler, Controller, ExecutionContext, Get, Header, HttpCode, Injectable, NestInterceptor, Param, Patch, Post, Query, StreamableFile, UseGuards, UseInterceptors } from '@nestjs/common';
+import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Role } from '../../../generated/prisma/client';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser, CurrentUserPayload } from '../../common/decorators/current-user.decorator';
 import { SanctionsGuard } from './sanctions.guard';
 import { SanctionsService } from './sanctions.service';
-import { SANCTION_MAX_FILE, SanctionFile } from './sanctions-storage.service';
-import { CreatePersonneSuivieDto, CreateSanctionDto, DepotSanctionPieceDto, LienDossierPersonneDto, ListeSanctionsDto, PageSanctionsDto, PatchPersonneSuivieDto, PatchSanctionDto, RecherchePersonnesDto, TransitionSanctionDto } from './sanctions.dto';
+import { ConfirmSanctionPieceDto, CreatePersonneSuivieDto, CreateSanctionDto, PrepareSanctionPieceDto, LienDossierPersonneDto, ListeSanctionsDto, PageSanctionsDto, PatchPersonneSuivieDto, PatchSanctionDto, RecherchePersonnesDto, TransitionSanctionDto } from './sanctions.dto';
 
 @Injectable()
 export class SanctionsNoStoreInterceptor implements NestInterceptor {
@@ -40,9 +38,9 @@ export class SanctionsController {
   constructor(private readonly sanctions: SanctionsService) {}
   @Get(':id/historique') history(@CurrentUser() user: CurrentUserPayload, @Param('id') id: string, @Query() dto: PageSanctionsDto) { return this.sanctions.historyList(user.id, id, dto); }
   @Get(':id/pieces') pieces(@CurrentUser() user: CurrentUserPayload, @Param('id') id: string, @Query() dto: PageSanctionsDto) { return this.sanctions.listPieces(user.id, id, dto); }
-  @Post(':id/pieces') @ApiConsumes('multipart/form-data')
-  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: SANCTION_MAX_FILE, files: 1, fields: 3, fieldSize: 8192, parts: 5 } }))
-  upload(@CurrentUser() user: CurrentUserPayload, @Param('id') id: string, @Body() dto: DepotSanctionPieceDto, @UploadedFile() file: SanctionFile) { return this.sanctions.uploadPiece(user.id, id, dto, file); }
+  // DEPLOY-02 — direct upload: announce, the browser writes the TEMPORARY private object, the server confirms.
+  @Post(':id/pieces/envoi') @HttpCode(200) prepare(@CurrentUser() user: CurrentUserPayload, @Param('id') id: string, @Body() dto: PrepareSanctionPieceDto) { return this.sanctions.prepareUpload(user.id, id, dto); }
+  @Post(':id/pieces/confirmation') confirm(@CurrentUser() user: CurrentUserPayload, @Param('id') id: string, @Body() dto: ConfirmSanctionPieceDto) { return this.sanctions.confirmUpload(user.id, id, dto); }
   @Get(':id/pieces/:pieceId/contenu')
   @Header('X-Content-Type-Options', 'nosniff')
   @Header('Content-Security-Policy', "default-src 'none'; sandbox")

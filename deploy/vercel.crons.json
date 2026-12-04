@@ -1,0 +1,8 @@
+{
+  "_comment": "NOT ACTIVE. Vercel only reads the root vercel.json: merge the « crons » array below into it to enable the schedules (Pro plan: per-minute schedules). On Hobby (daily cron only) call the same three URLs from an external scheduler every 1-5 minutes with the header « Authorization: Bearer <CRON_SECRET> ». Vercel Cron sends that header itself when the CRON_SECRET environment variable is set on the project.",
+  "crons": [
+    { "path": "/api/internal/cron/notifications", "schedule": "* * * * *" },
+    { "path": "/api/internal/cron/invitations", "schedule": "*/2 * * * *" },
+    { "path": "/api/internal/cron/maintenance", "schedule": "0 * * * *" }
+  ]
+}

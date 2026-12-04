@@ -63,6 +63,8 @@ function logoBuffer(): Buffer | null {
   const candidates = [
     join(__dirname, '..', '..', 'assets', 'brand', 'logo-fond-sombre.png'),
     join(process.cwd(), 'src', 'assets', 'brand', 'logo-fond-sombre.png'),
+    // DEPLOY-02 — bundled function: resources are included next to the working directory (vercel.json includeFiles).
+    join(process.cwd(), 'dist', 'src', 'assets', 'brand', 'logo-fond-sombre.png'),
   ];
   const found = candidates.find((path) => existsSync(path));
   return found ? readFileSync(found) : null;
@@ -83,7 +85,10 @@ export function renderInvoicePdf(invoice: InvoicePdfInput): Promise<Buffer> {
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
 
-    const logo = logoBuffer();
+    // DEPLOY-02 — the logo is embedded ONCE and referenced on every page (re-embedding it per page made a long invoice exceed
+    // the 4.5 MB response limit of a serverless function).
+    const logoBytes = logoBuffer();
+    const logo = logoBytes ? ((doc as unknown as { openImage(source: Buffer): unknown }).openImage(logoBytes) as Buffer) : null;
     const bottomLimit = () => doc.page.height - PAGE.bottom;
 
     /** Navy band with the logo (or the firm name) and the invoice number: repeated on every page. */
