@@ -18,12 +18,12 @@ import { randomUUID } from 'node:crypto';
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { DossiersService } from '../src/modules/dossiers/dossiers.service';
 import { NotificationsService } from '../src/modules/notifications/notifications.service';
 import { NotificationEmailService, NotificationEmailTransport } from '../src/modules/notifications/notification-email.service';
 import { BrevoSettings } from '../src/common/mail/brevo-settings';
 import { BrevoSendOutcome, BrevoTransactionalMessage } from '../src/common/mail/brevo-transactional.client';
+import { authzFor } from './helpers/authz';
 
 const prisma = new PrismaService();
 
@@ -41,9 +41,9 @@ class FakeSettings extends BrevoSettings {
 const transport = new FakeTransport();
 const email = new NotificationEmailService(prisma, new FakeSettings(), transport);
 const notifications = new NotificationsService(prisma, email);
-const dossiers = new DossiersService(prisma, new ActivityLogService(prisma), new FinancePermissionService(), notifications);
+const dossiers = new DossiersService(prisma, new ActivityLogService(prisma), authzFor(prisma), notifications);
 
-const u = { comptable: '', principal: '', avocat2: '', juriste: '', stagiaire: '', inactive: '' };
+const u = { chef: '', comptable: '', principal: '', avocat2: '', juriste: '', stagiaire: '', inactive: '' };
 const mail: Record<string, string> = {};
 let clientId = '', bank = '';
 const user = async (role: string, name: string, extra: object = {}) => {
@@ -67,6 +67,9 @@ before(async () => {
     user('COMPTABLE', 'Moussa Diallo'), user('AVOCAT', 'Me Bah'), user('AVOCAT', 'Me Leroux'), user('JURISTE', 'Awa Kone'), user('JURISTE', 'Kofi Mensah'),
     user('JURISTE', 'Ancien Collaborateur', { active: false })]);
   Object.assign(u, { comptable: comptable.id, principal: principal.id, avocat2: avocat2.id, juriste: juriste.id, stagiaire: stagiaire.id, inactive: inactive.id });
+  // PERM-03.2 — modifications are decided by the principal lawyer (a separate user, so the notification recipients stay unchanged).
+  u.chef = (await user('AVOCAT', 'Chef Principal')).id;
+  await prisma.invitationAuthority.create({ data: { id: 'cabinet', principalUserId: u.chef, version: 1, designationReference: 'DEV-03-TEST' } });
   clientId = (await prisma.client.create({ data: { nom: 'Client CONFIDENTIEL SA' } })).id;
   bank = (await prisma.caisse.create({ data: { nom: 'Banque DEV-03', type: 'BANCAIRE', devise: 'XOF', soldeInitial: '0.00', moyensOperation: ['VIREMENT'] } })).id;
 });
@@ -145,22 +148,22 @@ test('PG — réassignation : seuls les NOUVEAUX assignés sont notifiés ; assi
   const baseline = (await notifsOf(created.id)).length;
   assert.equal(baseline, 2);
   // Same lead lawyer and same collaborators: nothing.
-  await dossiers.update(created.id, { avocatResponsableId: u.principal, collaborateurIds: [u.juriste], juridiction: 'Tribunal' } as never, u.comptable);
+  await dossiers.update(created.id, { avocatResponsableId: u.principal, collaborateurIds: [u.juriste], juridiction: 'Tribunal' } as never, u.chef);
   assert.deepEqual([(await notifsOf(created.id)).length, await versionOf(created.id)], [baseline, 1]);
   // New lead lawyer: only him; the previous one is not notified.
-  await dossiers.update(created.id, { avocatResponsableId: u.avocat2 } as never, u.comptable);
+  await dossiers.update(created.id, { avocatResponsableId: u.avocat2 } as never, u.chef);
   assert.deepEqual([(await notifsOf(created.id)).length, await versionOf(created.id)], [baseline + 1, 2]);
   assert.equal((await notifsOf(created.id)).pop()!.destinataireId, u.avocat2);
   // Collaborators replaced wholesale: only the really new one is notified (juriste stays, stagiaire joins).
-  await dossiers.update(created.id, { collaborateurIds: [u.juriste, u.stagiaire] } as never, u.comptable);
+  await dossiers.update(created.id, { collaborateurIds: [u.juriste, u.stagiaire] } as never, u.chef);
   const afterCollab = await notifsOf(created.id);
   assert.deepEqual([afterCollab.length, afterCollab.pop()!.destinataireId, await versionOf(created.id)], [baseline + 2, u.stagiaire, 3]);
   // Self-assignation by the author: nothing (and the version is still bumped only once per real addition).
-  await dossiers.update(created.id, { collaborateurIds: [u.juriste, u.stagiaire, u.comptable] } as never, u.comptable);
+  await dossiers.update(created.id, { collaborateurIds: [u.juriste, u.stagiaire, u.chef] } as never, u.chef);
   assert.equal((await notifsOf(created.id)).length, baseline + 2);
   // A → B → A: coming back to a previous lead lawyer is a NEW event, notified again.
-  await dossiers.update(created.id, { avocatResponsableId: u.principal } as never, u.comptable);
-  await dossiers.update(created.id, { avocatResponsableId: u.avocat2 } as never, u.comptable);
+  await dossiers.update(created.id, { avocatResponsableId: u.principal } as never, u.chef);
+  await dossiers.update(created.id, { avocatResponsableId: u.avocat2 } as never, u.chef);
   const keys = (await notifsOf(created.id)).filter(n => n.destinataireId === u.avocat2).map(n => n.dedupeKey);
   assert.equal(keys.length, 2);
   assert.equal(new Set(keys).size, 2, 'distinct events, distinct deduplication keys');
@@ -173,22 +176,22 @@ test('PG — dossier antérieur à DEV-03 (version 0) : aucune notification rét
   const legacy = await legacyDossier();
   assert.equal(await versionOf(legacy), 0);
   assert.equal((await notifsOf(legacy)).length, 0);
-  await dossiers.update(legacy, { avocatResponsableId: u.avocat2 } as never, u.comptable);
+  await dossiers.update(legacy, { avocatResponsableId: u.avocat2 } as never, u.chef);
   assert.deepEqual([await recipients(legacy), await versionOf(legacy)], [[u.avocat2], 1]);
 });
 
 test('PG — échec de modification (avocat inconnu ou inactif) : ni notification ni changement de version', async () => {
   const id = await legacyDossier();
-  await assert.rejects(dossiers.update(id, { avocatResponsableId: 'inexistant' } as never, u.comptable), NotFoundException);
-  await assert.rejects(dossiers.update(id, { avocatResponsableId: u.inactive } as never, u.comptable), BadRequestException);
-  await assert.rejects(dossiers.update(id, { avocatResponsableId: u.avocat2, collaborateurIds: ['inexistant'] } as never, u.comptable), NotFoundException);
+  await assert.rejects(dossiers.update(id, { avocatResponsableId: 'inexistant' } as never, u.chef), NotFoundException);
+  await assert.rejects(dossiers.update(id, { avocatResponsableId: u.inactive } as never, u.chef), BadRequestException);
+  await assert.rejects(dossiers.update(id, { avocatResponsableId: u.avocat2, collaborateurIds: ['inexistant'] } as never, u.chef), NotFoundException);
   assert.deepEqual([(await notifsOf(id)).length, await versionOf(id)], [0, 0]);
   assert.equal((await prisma.dossier.findUniqueOrThrow({ where: { id } })).avocatResponsableId, u.principal, 'unchanged');
 });
 
 test('PG — concurrence : 6 réassignations simultanées vers la même personne = UNE notification', async () => {
   const id = await legacyDossier();
-  const outcomes = await Promise.allSettled(Array.from({ length: 6 }, () => dossiers.update(id, { avocatResponsableId: u.avocat2 } as never, u.comptable)));
+  const outcomes = await Promise.allSettled(Array.from({ length: 6 }, () => dossiers.update(id, { avocatResponsableId: u.avocat2 } as never, u.chef)));
   for (const outcome of outcomes) if (outcome.status === 'rejected') assert.ok(outcome.reason instanceof ConflictException, 'only the documented retry conflict is acceptable');
   assert.ok(outcomes.some(o => o.status === 'fulfilled'));
   await email.idle();

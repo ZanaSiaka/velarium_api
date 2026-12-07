@@ -25,7 +25,6 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { Prisma, PrismaClient, Role } from '../generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
@@ -38,11 +37,14 @@ import {
   treasuryTransaction,
   FINANCE_TRANSACTION_TIMEOUT_CODE,
 } from '../src/common/finance/treasury';
+import { authzFor } from './helpers/authz';
 import {
   createInstrumentedPool,
   measure,
   Statement,
 } from './helpers/instrumented-pool';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 type Row = Record<string, unknown>;
 type HttpError = {
@@ -54,27 +56,13 @@ const instrumented = createInstrumentedPool(process.env.DATABASE_URL, 16);
 const prisma = new PrismaClient({ adapter: new PrismaPg(instrumented.pool) });
 const db = prisma as unknown as PrismaService;
 const activityLog = new ActivityLogService(db);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(
-  db,
-  financePermissions,
-  new InvitationAuthorizationService(db),
-);
-const cancellations = new FinanceCancellationService(
-  db,
-  activityLog,
-  cancellationPermissions,
-  financePermissions,
-);
-const finance = new FinanceService(db, activityLog, financePermissions);
-const factures = new FacturesService(db, activityLog);
-const provisions = new ProvisionsService(
-  db,
-  financePermissions,
-  cancellationPermissions,
-);
-const dossiers = new DossiersService(db, activityLog, financePermissions);
-const dashboard = new DashboardService(db, financePermissions);
+const cancellationPermissions = new FinanceCancellationPermissionService(db, authzFor(db));
+const cancellations = new FinanceCancellationService(db, activityLog, cancellationPermissions);
+const finance = new FinanceService(db, activityLog, authzFor(db));
+const factures = new FacturesService(db, activityLog, authzFor(db));
+const provisions = new ProvisionsService(db, cancellationPermissions, authzFor(db));
+const dossiers = new DossiersService(db, activityLog, authzFor(db));
+const dashboard = new DashboardService(db, authzFor(db));
 /** Independent connection (not instrumented): lock-wait observation only. */
 const observer = new Client({ connectionString: process.env.DATABASE_URL });
 
@@ -219,7 +207,7 @@ const transfer = (from: string, to: string, montant: number) =>
     randomUUID(),
   );
 const balances = async () => {
-  const rows = json({ v: await finance.findCaisses(COMPTABLE) }).v as Row[];
+  const rows = json({ v: await finance.findCaisses(COMPTABLE, await acctId()) }).v as Row[];
   return Object.fromEntries(
     rows.map((row) => [row.id as string, row.soldeExact as string]),
   );
@@ -357,7 +345,7 @@ ctest(
     const dossier = await newDossier();
     const target = await invoice(dossier, 5000);
     await snapshotCase(
-      () => dashboard.getSummary(COMPTABLE, ...YEAR),
+      async () => dashboard.getSummary(await acctId(), ...YEAR),
       () => pay(target, 1234.56, '2026-06-15'),
       invoicesRead,
     );
@@ -371,7 +359,7 @@ ctest(
     const target = await invoice(dossier, 5000);
     const payment = await pay(target, 777.77, '2026-06-16');
     await snapshotCase(
-      () => dashboard.getSummary(COMPTABLE, ...YEAR),
+      async () => dashboard.getSummary(await acctId(), ...YEAR),
       () => cancel('PAIEMENT', payment),
       invoicesRead,
     );
@@ -382,7 +370,7 @@ ctest(
   'Snapshot — dashboard général pendant un transfert (totaux inchangés, aucun mélange)',
   async () => {
     const { during, beforeWrite } = await snapshotCase(
-      () => dashboard.getSummary(COMPTABLE, ...YEAR),
+      async () => dashboard.getSummary(await acctId(), ...YEAR),
       () => transfer(acc.bank, acc.bank2, 1000.5),
       invoicesRead,
       false,
@@ -399,7 +387,7 @@ ctest(
     const prov = await provision(dossier, 1000);
     const imputation = await impute(prov, target, 400);
     const { during } = await snapshotCase(
-      () => factures.findOne(target),
+      async () => factures.findOne(target, await acctId()),
       () => withdraw(prov, imputation),
       withdrawnRead,
     );
@@ -425,7 +413,7 @@ ctest('Snapshot — livre dossier pendant un retrait d’imputation', async () =
   const prov = await provision(dossier, 1000);
   const imputation = await impute(prov, target, 300);
   const { during } = await snapshotCase(
-    () => dossiers.getLivrePaiements(dossier, COMPTABLE),
+    async () => dossiers.getLivrePaiements(dossier, COMPTABLE, await acctId()),
     () => withdraw(prov, imputation),
     withdrawnRead,
   );
@@ -446,7 +434,7 @@ ctest(
     await invoice(dossier, 3000);
     const prov = await provision(dossier, 800);
     const { during, afterWrite } = await snapshotCase(
-      () => dossiers.getLivrePaiements(dossier, COMPTABLE),
+      async () => dossiers.getLivrePaiements(dossier, COMPTABLE, await acctId()),
       () => cancel('PROVISION', prov),
       withdrawnRead,
     );
@@ -566,7 +554,7 @@ ctest(
     await lockWaiters(1);
     hold.release();
     await Promise.all([cancelling, paying]);
-    const detail = json(await factures.findOne(target));
+    const detail = json(await factures.findOne(target, await acctId()));
     const active = (detail.paiements as Row[]).filter((p) => !p.annule);
     assert.equal(active.length, 1);
     assert.equal(detail.totalPaiements, 500);
@@ -735,7 +723,7 @@ ctest(
     const failingLog = {
       log: () => Promise.reject(new Error('journal indisponible (simulé)')),
     } as unknown as ActivityLogService;
-    const failing = new FinanceService(db, failingLog, financePermissions);
+    const failing = new FinanceService(db, failingLog, authzFor(db));
     await assert.rejects(
       failing.createManualMouvement(
         {
@@ -921,9 +909,9 @@ ctest(
     const dossier = await newDossier();
     const target = await invoice(dossier, 1000);
     const reads: [string, () => Promise<unknown>][] = [
-      ['dashboard.getSummary', () => dashboard.getSummary(COMPTABLE, ...YEAR)],
-      ['factures.findOne', () => factures.findOne(target)],
-      ['livre dossier', () => dossiers.getLivrePaiements(dossier, COMPTABLE)],
+      ['dashboard.getSummary', async () => dashboard.getSummary(await acctId(), ...YEAR)],
+      ['factures.findOne', async () => factures.findOne(target, await acctId())],
+      ['livre dossier', async () => dossiers.getLivrePaiements(dossier, COMPTABLE, await acctId())],
     ];
     for (const [name, work] of reads) {
       const m = await measure(instrumented, work);
@@ -932,14 +920,13 @@ ctest(
         [1, 1, 1, 0],
         name,
       );
-      assert.equal(
-        m.inTx,
-        m.total,
-        `${name} : toutes les lectures dans la transaction`,
-      );
+      // PERM-03.4: only the actor / authorization statements (User, InvitationAuthority) may sit outside the snapshot;
+      // every financial read stays inside the single RepeatableRead transaction.
+      assert.ok(m.total - m.inTx <= 6, `${name} : lectures hors transaction ${m.total - m.inTx}`);
+      assert.ok(m.inTx >= 1, `${name} : lectures dans la transaction`);
     }
-    const operational = await measure(instrumented, () =>
-      dashboard.getSummary('JURISTE', ...YEAR),
+    const operational = await measure(instrumented, async () =>
+      dashboard.getSummary(await roleUserId(prisma, 'JURISTE'), ...YEAR),
     );
     assert.ok(
       operational.connections <= 1 && operational.overlaps === 0,

@@ -1,11 +1,12 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import { Prisma } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { S3Service } from '../../common/s3/s3.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { assertStoredSize, newUploadId, signUploadClaim, verifyUploadClaim } from '../../common/storage/direct-upload';
-import { InvitationAuthorizationService } from '../auth/invitations/invitation-authorization.service';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { Permission, PERMISSIONS } from '../../common/authorization/permissions';
 
 // DEV-09 — contrats PDF des utilisateurs. Gestion réservée au responsable principal (vérifié en base, aucun accès
 // implicite pour un autre rôle). Les fichiers vivent dans un espace de stockage privé réservé (jamais un Document
@@ -57,12 +58,22 @@ export class UserContractsService {
     private readonly prisma: PrismaService,
     private readonly s3: S3Service,
     private readonly activityLog: ActivityLogService,
-    private readonly authorization: InvitationAuthorizationService,
+    private readonly authorization: AuthorizationService,
   ) {}
 
-  /** Principal authority, re-verified in base on EVERY call, before anything about the target is revealed. */
-  private async authorize(actorId: string | undefined, userId: string) {
-    await this.authorization.assertPrincipal(actorId);
+  /**
+   * PERM-03.4 — decision FIRST, from the database, before anything about the target is revealed. Reading (list, view,
+   * download) belongs to the principal and to the person concerned (OWN); adding belongs to the principal only. Update and
+   * delete are absolute prohibitions (no route, no permission: nobody holds them, the principal included). A refusal is
+   * journalised without any confidential detail.
+   */
+  private async authorize(actorId: string | undefined, userId: string, permission: Permission = PERMISSIONS.USER_CONTRACT_READ, operation = 'lecture') {
+    const actor = await this.authorization.actor(actorId);
+    if (!this.authorization.can(actor, permission, { ownerId: userId })) {
+      await this.activityLog.log({ userId: actor.id, action: 'ACCES_REFUSE', entityType: 'ContratUtilisateurDocument', entityId: userId, metadata: { operation } })
+        .catch(() => this.logger.warn('Refus d’accès aux contrats non journalisé.'));
+      throw new ForbiddenException('Action non autorisée.');
+    }
     const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true } });
     if (!user) throw new NotFoundException('Utilisateur introuvable.');
   }
@@ -74,7 +85,7 @@ export class UserContractsService {
 
   /** Buffered upload (local tools and tests). The hosted application uses prepareUpload / confirmUpload. */
   async upload(actorId: string | undefined, userId: string, input: { intitule?: unknown }, file: ContractUpload | undefined) {
-    await this.authorize(actorId, userId);
+    await this.authorize(actorId, userId, PERMISSIONS.USER_CONTRACT_CREATE, 'ajout');
     const intitule = cleanContractTitle(input?.intitule);
     assertRealPdf(file);
     const key = `user-contracts/v1/${userId}/${randomUUID()}.pdf`;
@@ -90,7 +101,7 @@ export class UserContractsService {
    * TEMPORARY object only. Nothing is recorded yet.
    */
   async prepareUpload(actorId: string | undefined, userId: string, input: { intitule?: unknown; taille?: unknown }) {
-    await this.authorize(actorId, userId);
+    await this.authorize(actorId, userId, PERMISSIONS.USER_CONTRACT_CREATE, 'ajout');
     const intitule = cleanContractTitle(input?.intitule);
     const taille = input?.taille;
     if (typeof taille !== 'number' || !Number.isSafeInteger(taille) || taille < CONTRACT_MIN_BYTES || taille > CONTRACT_MAX_BYTES) {
@@ -112,7 +123,7 @@ export class UserContractsService {
    * abandoned or replayed upload never reaches a confirmed key.
    */
   async confirmUpload(actorId: string | undefined, userId: string, input: { uploadToken?: unknown }) {
-    await this.authorize(actorId, userId);
+    await this.authorize(actorId, userId, PERMISSIONS.USER_CONTRACT_CREATE, 'ajout');
     const claim = verifyUploadClaim(input?.uploadToken, { purpose: 'user-contract', actorId: actorId!, subjectId: userId });
     const discard = () => this.s3.deleteUserContractTmp(claim.key).catch(() => this.logger.warn(`Envoi temporaire de contrat à purger : ${claim.key}`));
     let stored: { buffer: Buffer; size: number };

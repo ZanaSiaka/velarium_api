@@ -1,4 +1,3 @@
-import { FinancePermissionService } from '../finance/finance-permission.service';
 import { FinancialDataGuard } from '../../common/guards/financial-data.guard';
 // import { Module } from '@nestjs/common';
 
@@ -24,6 +23,7 @@ import { ActivityLogModule } from '../activity-log/activity-log.module';
 import { FinanceModule } from '../finance/finance.module';
 import { InvitationAuthorityCoreModule } from '../auth/invitations/invitation-authority-core.module';
 import { FinanceCancellationPermissionService } from '../finance/finance-cancellation-permission.service';
+import { AuthorizationModule } from '../../common/authorization/authorization.module';
 
 @Module({
   imports: [
@@ -32,13 +32,15 @@ import { FinanceCancellationPermissionService } from '../finance/finance-cancell
     FinanceModule,
     // DEV-04.4 — read-only AUTH-02 principal for the display-rate correction right (as ProvisionsModule).
     InvitationAuthorityCoreModule,
+    // PERM-03.3 — central authorization (rows, dossiers, assignments).
+    AuthorizationModule,
   ],
 
   controllers: [
     FacturesController,
   ],
 
-  providers: [FinancialDataGuard, FinancePermissionService, FinanceCancellationPermissionService,
+  providers: [FinancialDataGuard, FinanceCancellationPermissionService,
     FacturesService,
   ],
 

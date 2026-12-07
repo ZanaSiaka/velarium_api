@@ -1,3 +1,7 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '../../../test/helpers/spec';
+import { specAuthorization } from '../../../test/helpers/spec-authorization';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { SanctionSearchRateLimitGuard } from './sanction-search-rate-limit.guard';
 import { INestApplication, UnauthorizedException, ValidationPipe } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -10,7 +14,6 @@ import { SanctionsService } from './sanctions.service';
 import { SanctionsGuard } from './sanctions.guard';
 import { sanctionsFixture } from './sanctions.fixtures';
 
-jest.mock('../../prisma/prisma.service', () => ({ PrismaService: class {} }));
 const routes: [string,string][] = [
   ['get','/personnes-suivies'], ['post','/personnes-suivies'], ['get','/personnes-suivies/person'],
   ['patch','/personnes-suivies/person'],
@@ -28,6 +31,7 @@ describe('P3.1 all HTTP routes require an active lawyer (mock database)', () => 
     const module = await Test.createTestingModule({
       controllers: [PersonnesSuiviesController, SanctionsController],
       providers: [SanctionsService, SanctionsGuard,
+        { provide: AuthorizationService, useValue: specAuthorization(f.db, 'avocat') },
         { provide: PrismaService, useValue: f.db }, { provide: SanctionsStorageService, useValue: f.storage },
         { provide: APP_GUARD, useValue: { canActivate(context) {
           const req = context.switchToHttp().getRequest();
@@ -36,7 +40,10 @@ describe('P3.1 all HTTP routes require an active lawyer (mock database)', () => 
           req.user = { id: 'avocat', role: 'AVOCAT' }; return true;
         } } }, { provide: APP_GUARD, useClass: RolesGuard },
       ],
-    }).compile();
+    })
+      // The persistent rate limit of the search is covered on PostgreSQL (auth-perm05-1-contextual.pg.ts).
+      .overrideGuard(SanctionSearchRateLimitGuard).useValue({ canActivate: () => true })
+      .compile();
     service = module.get(SanctionsService);
     app = module.createNestApplication(); app.setGlobalPrefix('api');
     app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));

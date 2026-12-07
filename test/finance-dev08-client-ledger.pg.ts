@@ -15,7 +15,6 @@ import { readFileSync } from 'node:fs';
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
 import { InvitationAuthorizationService } from '../src/modules/auth/invitations/invitation-authorization.service';
@@ -25,22 +24,22 @@ import { DossiersService } from '../src/modules/dossiers/dossiers.service';
 import { ClientsService } from '../src/modules/clients/clients.service';
 import { FinancialDataGuard } from '../src/common/guards/financial-data.guard';
 import { parseLedgerQuery } from '../src/common/finance/client-ledger';
+import { authzFor } from './helpers/authz';
 
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions, financePermissions);
-const factures = new FacturesService(prisma, activityLog, cancellationPermissions);
-const provisions = new ProvisionsService(prisma, financePermissions, cancellationPermissions);
-const dossiers = new DossiersService(prisma, activityLog, financePermissions);
-const clients = new ClientsService(prisma, activityLog);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, cancellationPermissions, authzFor(prisma));
+const dossiers = new DossiersService(prisma, activityLog, authzFor(prisma));
+const clients = new ClientsService(prisma, activityLog, authzFor(prisma));
 
 const u = { comptable: '', principal: '', juriste: '' };
 let clientId = '', otherClientId = '', bank = '', d1 = '', d2 = '', otherDossier = '';
 
 const user = (role: string, name: string) => prisma.user.create({ data: { name, email: `${name}-${randomUUID()}@dev08.test`, passwordHash: 'x', role: role as any } });
-const ledger = (query: Record<string, string | number> = {}, id = clientId) => clients.getLivrePaiements(id, query as any) as Promise<any>;
+const ledger = (query: Record<string, string | number> = {}, id = clientId) => clients.getLivrePaiements(id, query as any, u.principal) as Promise<any>;
 const everything = async (extra: Record<string, string | number> = {}) => (await ledger({ limit: 50, ...extra })).historique.operations as any[];
 const bad = (promise: Promise<unknown>, type: any) => assert.rejects(promise, type);
 
@@ -181,7 +180,7 @@ test('PG — filtres : dossier, période et type ; agrégats suivent le dossier 
 });
 
 test('PG — permissions et confidentialité : garde financière sur la route, aucune donnée d’un autre client, aucune écriture', async () => {
-  const guard = new FinancialDataGuard(prisma, financePermissions);
+  const guard = new FinancialDataGuard(authzFor(prisma));
   const context = (userId: string) => ({ switchToHttp: () => ({ getRequest: () => ({ user: { id: userId } }), getResponse: () => ({ setHeader() {} }) }) }) as any;
   await assert.rejects(guard.canActivate(context(u.juriste)), ForbiddenException);
   assert.equal(await guard.canActivate(context(u.comptable)), true);

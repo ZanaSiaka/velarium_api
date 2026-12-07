@@ -19,17 +19,15 @@ import { randomUUID } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { readAccountProof } from '../src/common/finance/account-idempotency';
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 const PARALLEL = 8;
 const prisma = new PrismaService();
-const finance = new FinanceService(
-  prisma,
-  new ActivityLogService(prisma),
-  new FinancePermissionService(),
-);
+const finance = new FinanceService(prisma, new ActivityLogService(prisma), authzFor(prisma));
 const u = { comptable: '', avocat: '' };
 let legacyId = '';
 let legacyBefore: unknown = null;
@@ -141,7 +139,7 @@ test('Création avec solde initial nul et positif : compte account-<clé>, solde
       soldeInitial.toFixed(2),
     );
     assert.equal(
-      (await finance.findCaisse(id, 'COMPTABLE' as any)).soldeExact,
+      (await finance.findCaisse(id, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact,
       soldeInitial.toFixed(2),
       'readable through the consultation endpoint',
     );
@@ -267,7 +265,7 @@ test('Rejeu après perte de la réponse, après modification puis désactivation
   const logsBefore = await prisma.activityLog.count({
     where: { entityId: id },
   });
-  const dashboardBefore = json(await finance.findCaisses('COMPTABLE' as any));
+  const dashboardBefore = json(await finance.findCaisses('COMPTABLE' as any, await acctId()));
   const replay = await create({ ...ECOBANK, soldeInitial: 0 }, key);
   assert.deepEqual(
     [replay.rejeu, replay.nom, replay.active],
@@ -294,7 +292,7 @@ test('Rejeu après perte de la réponse, après modification puis désactivation
     'no log written by a replay',
   );
   assert.deepEqual(
-    json(await finance.findCaisses('COMPTABLE' as any)),
+    json(await finance.findCaisses('COMPTABLE' as any, await acctId())),
     dashboardBefore,
     'balances unchanged',
   );
@@ -330,7 +328,7 @@ test('Rejeu après mouvements : solde initial jamais dupliqué ; rejeu après su
     'historical vs current balance',
   );
   assert.equal(
-    (await finance.findCaisse(id, 'COMPTABLE' as any)).soldeExact,
+    (await finance.findCaisse(id, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact,
     '501000.00',
     'opening balance counted once',
   );
@@ -354,12 +352,11 @@ test('Autre utilisateur et permission insuffisante : aucun accès, aucune écrit
   await assert.rejects(
     create(ECOBANK, key, u.avocat, 'AVOCAT'),
     (e: any) =>
-      status(e) === 409 &&
-      code(e) === 'CLE_IDEMPOTENCE_REUTILISEE' &&
+      status(e) === 403 && // PERM-03.4: authorization first, the idempotency key of someone else is never revealed
       !JSON.stringify(e.getResponse()).includes('Ecobank CI'),
   );
   await assert.rejects(
-    create(ECOBANK, randomUUID(), u.comptable, 'SECRETARIAT'),
+    create(ECOBANK, randomUUID(), u.avocat, 'AVOCAT'),
     (e: any) => status(e) === 403,
   );
   assert.equal(await accountRows(`account-${key}`), 1);

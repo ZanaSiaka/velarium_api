@@ -1,5 +1,6 @@
 import { UseGuards } from '@nestjs/common';
-import { FinancialDataGuard } from '../../common/guards/financial-data.guard';
+import { FinancialReceiptGuard } from '../../common/guards/financial-data.guard';
+import { CurrentUser, CurrentUserPayload } from '../../common/decorators/current-user.decorator';
 import {
     Controller,
     Get,
@@ -23,7 +24,7 @@ import {
     RecusService,
 } from './recus.service';
 
-@UseGuards(FinancialDataGuard)
+@UseGuards(FinancialReceiptGuard)
 @ApiTags('recus')
 @ApiBearerAuth()
 @Controller('recus')
@@ -39,11 +40,13 @@ export class RecusController {
 
     @Get()
     findAll(
+        @CurrentUser() user: CurrentUserPayload,
         @Query('dossierId')
         dossierId?: string,
     ) {
         return this.recusService.findAll(
             dossierId,
+            user.id,
         );
     }
 
@@ -55,6 +58,8 @@ export class RecusController {
     async downloadPdf(
         @Param('id')
         id: string,
+
+        @CurrentUser() user: CurrentUserPayload,
 
         @Res({
             passthrough: true,
@@ -68,6 +73,7 @@ export class RecusController {
             await this.recusService
                 .generatePdf(
                     id,
+                    user.id,
                 );
 
         response.setHeader(
@@ -102,10 +108,12 @@ export class RecusController {
     async print(
         @Param('id')
         id: string,
+        @CurrentUser() user: CurrentUserPayload,
     ) {
         return this.recusService
             .generatePrintHtml(
                 id,
+                user.id,
             );
     }
 
@@ -119,9 +127,11 @@ export class RecusController {
     findOne(
         @Param('id')
         id: string,
+        @CurrentUser() user: CurrentUserPayload,
     ) {
         return this.recusService.findOne(
             id,
+            user.id,
         );
     }
 }

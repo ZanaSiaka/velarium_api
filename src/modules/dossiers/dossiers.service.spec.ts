@@ -1,13 +1,12 @@
+import { beforeEach, describe, expect, it, jest } from '../../../test/helpers/spec';
+import { specAuthorization } from '../../../test/helpers/spec-authorization';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { DossiersService } from './dossiers.service';
-import { FinancePermissionService } from '../finance/finance-permission.service';
 import { UpdateDossierDto } from './dto/update-dossier.dto';
 
 // No database connection: exercise the service against transaction delegates.
-jest.mock('../../prisma/prisma.service', () => ({ PrismaService: class {} }));
-jest.mock('../../../generated/prisma/client', () => jest.requireActual('../../../generated/prisma/enums'));
 
 describe('DossiersService partial updates', () => {
   let service: DossiersService;
@@ -25,11 +24,12 @@ describe('DossiersService partial updates', () => {
     };
     tx = {
       user: {
-        findUnique: jest.fn().mockResolvedValue({ id: 'avocat', active: true, role: 'AVOCAT' }),
-        findMany: jest.fn().mockImplementation(async ({ where }) => where.id.in.map((id) => ({ id }))),
+        // 'user' is the actor (principal); any other id is the responsible lawyer being checked.
+        findUnique: jest.fn(async ({ where }) => ({ id: where.id, active: true, role: 'AVOCAT' })),
+        findMany: jest.fn().mockImplementation(async ({ where }) => where.id.in.map((id) => ({ id, active: true }))),
       },
       dossierCollaborateur: { deleteMany: jest.fn().mockImplementation(async () => { stored.collaborateurs = []; }) },
-      dossier: { findUniqueOrThrow: jest.fn().mockImplementation(async () => ({ statut: stored.statut, dateCloture: stored.dateCloture, archive: stored.archive, kycSoupcon: stored.kycSoupcon, declarationSoupcon: stored.declarationSoupcon })), update: jest.fn().mockImplementation(async ({ data }) => {
+      dossier: { findUnique: jest.fn(async () => ({ avocatResponsableId: stored.avocatResponsableId ?? 'user', collaborateurs: [] })), findUniqueOrThrow: jest.fn().mockImplementation(async () => ({ avocatClientTelephone: stored.avocatClientTelephone, collaborateurs: [], avocatResponsableId: stored.avocatResponsableId ?? 'user', clientId: 'client', statut: stored.statut, dateCloture: stored.dateCloture, archive: stored.archive, kycSoupcon: stored.kycSoupcon, declarationSoupcon: stored.declarationSoupcon })), update: jest.fn().mockImplementation(async ({ data }) => {
         for (const [key, value] of Object.entries(data)) {
           if (value !== undefined && key !== 'collaborateurs') stored[key] = value;
         }
@@ -43,7 +43,8 @@ describe('DossiersService partial updates', () => {
       catch (error) { stored = snapshot; throw error; }
     }) };
     log = { log: jest.fn().mockResolvedValue(undefined) };
-    service = new DossiersService(prisma, log, new FinancePermissionService());
+    const authz = { user: { findUnique: jest.fn(async () => ({ id: 'user', role: 'AVOCAT', active: true })) }, dossier: { findUnique: jest.fn(async () => ({ avocatResponsableId: stored.avocatResponsableId ?? 'user', collaborateurs: [] })) } };
+    service = new DossiersService(prisma, log, specAuthorization(authz, 'user'));
     jest.spyOn(service, 'findOne').mockResolvedValue(stored);
   });
 
@@ -62,7 +63,7 @@ describe('DossiersService partial updates', () => {
   it('validates and replaces collaborators without duplicates in a transaction', async () => {
     await service.update('dossier', { collaborateurIds: ['a', 'a', 'b'] }, 'user');
     expect(stored.collaborateurs).toEqual(['a', 'b']);
-    expect(tx.user.findMany).toHaveBeenCalledWith({ where: { id: { in: ['a', 'b'] } }, select: { id: true } });
+    expect(tx.user.findMany).toHaveBeenCalledWith({ where: { id: { in: ['a', 'b'] } }, select: { id: true, active: true } });
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
     expect(tx.user.findMany.mock.invocationCallOrder[0]).toBeLessThan(tx.dossierCollaborateur.deleteMany.mock.invocationCallOrder[0]);
   });
@@ -98,7 +99,7 @@ describe('DossiersService partial updates', () => {
     expect(stored.declarationSoupcon).toBeNull();
   });
   it.each([null, { active: false }])('rejects a missing or inactive responsible lawyer %p', async (avocat) => {
-    tx.user.findUnique.mockResolvedValue(avocat);
+    tx.user.findUnique.mockImplementation(async ({ where }) => where.id === 'user' ? { id: 'user', active: true, role: 'AVOCAT' } : avocat as any);
     await expect(service.update('dossier', { avocatResponsableId: 'avocat', collaborateurIds: [] }, 'user')).rejects.toThrow(avocat ? BadRequestException : NotFoundException);
     expect(tx.dossier.update).not.toHaveBeenCalled();
     expect(tx.dossierCollaborateur.deleteMany).not.toHaveBeenCalled();
@@ -109,8 +110,9 @@ describe('DossiersService partial updates', () => {
   });
   it('rejects an inactive responsible lawyer on creation before financial writes', async () => {
     prisma.dossier = { count: jest.fn().mockResolvedValue(0) };
-    tx.client = { findUnique: jest.fn().mockResolvedValue({ id: 'client' }) };
-    tx.user.findUnique.mockResolvedValueOnce({ active: true, role: 'AVOCAT' }).mockResolvedValueOnce({ active: false });
+    tx.client = { findUnique: jest.fn().mockResolvedValue({ id: 'client' }), findFirst: jest.fn().mockResolvedValue({ id: 'client' }) };
+    tx.mouvementFinance = { findUnique: jest.fn().mockResolvedValue(null), create: jest.fn() };
+    tx.user.findUnique.mockResolvedValueOnce({ id: 'user', active: true, role: 'AVOCAT' }).mockResolvedValueOnce({ active: false });
     const consoleSpy = jest.spyOn(console, 'log').mockImplementation(() => {});
     try {
       await expect(service.create({ montantFraisOuverture: 100, fraisOuvertureRegles: true, clientId: 'client', avocatResponsableId: 'avocat' } as any, 'user', '3f1c2b8e-4a5d-4e6f-9a7b-1c2d3e4f5a6b')).rejects.toThrow(BadRequestException);

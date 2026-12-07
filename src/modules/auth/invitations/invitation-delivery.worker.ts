@@ -16,7 +16,8 @@ const sleep = (ms: number, signal: AbortSignal) => new Promise<void>(resolve => 
 /**
  * AUTH-02.3.2 — orchestration of the EXISTING InvitationDeliveryProcessor:
  *   claimNext → prepare → transport (after commit, outside any transaction) → recordOutcome
- * Never started by the HTTP application: only invitation-delivery-worker.main.ts calls run().
+ * The HTTP application never starts it by itself: run() is called by invitation-delivery-worker.main.ts and,
+ * for one bounded pass, by the secret-protected scheduled route (DEPLOY-02, serverless hosting only).
  * Logs contain counts and controlled codes only — never addresses, URLs, secrets or provider bodies.
  */
 @Injectable()

@@ -12,6 +12,7 @@ import { UserAdministrationService } from './user-administration.service';
 import { UserContractsController } from './user-contracts.controller';
 import { UserContractsService } from './user-contracts.service';
 import { ActivityLogModule } from '../activity-log/activity-log.module';
+import { AuthorizationModule } from '../../common/authorization/authorization.module';
 
 @Module({
   imports: [
@@ -19,6 +20,8 @@ import { ActivityLogModule } from '../activity-log/activity-log.module';
     S3Module,
     // DEV-09 — journal des ajouts et accès aux contrats.
     ActivityLogModule,
+    // PERM-03.1 — central authorization (principal, ownership).
+    AuthorizationModule,
     // Provider-only (no controller): principal authority checks for sensitive user operations.
     InvitationAuthorityCoreModule,
     // DEV-01.4 — revocation of sessions/challenges on deactivation (mandatory 2FA, REQUIRED mode only).

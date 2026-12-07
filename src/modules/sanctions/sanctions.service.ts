@@ -6,6 +6,8 @@ import { ActionSanction, EtatMesureSanction as Etat, QualificationSanction as Qu
 import { PrismaService } from '../../prisma/prisma.service';
 import { ConfirmSanctionPieceDto, CreatePersonneSuivieDto, CreateSanctionDto, DepotSanctionPieceDto, PrepareSanctionPieceDto, LienDossierPersonneDto, ListeSanctionsDto, PageSanctionsDto, PatchPersonneSuivieDto, PatchSanctionDto, RecherchePersonnesDto, TransitionSanctionDto } from './sanctions.dto';
 import { SANCTION_MAX_FILE, SANCTION_PREFIX, SANCTION_TMP_PREFIX, SanctionFile, SanctionsStorageService } from './sanctions-storage.service';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { Actor, PERMISSIONS, Permission } from '../../common/authorization/permissions';
 import { assertStoredSize, newUploadId, signUploadClaim, verifyUploadClaim } from '../../common/storage/direct-upload';
 
 const PERSON = { id: true, nature: true, nom: true, identifiantType: true, identifiantValeur: true, justificationIdentite: true, identiteVerifieeAt: true, identiteVerifieeParId: true, clientId: true, createdById: true, version: true, createdAt: true, updatedAt: true } satisfies Prisma.PersonneSuivieSelect;
@@ -32,7 +34,50 @@ export const MEASURE_TRANSITIONS: Readonly<Record<Etat, readonly Etat[]>> = {
 
 @Injectable()
 export class SanctionsService {
-  constructor(private readonly prisma: PrismaService, private readonly storage: SanctionsStorageService) {}
+  constructor(private readonly prisma: PrismaService, private readonly storage: SanctionsStorageService, private readonly authorization: AuthorizationService) {}
+
+  // ---------------------------------------------------------------------------------- PERM-03.2 : périmètres
+  /**
+   * A person/alert is "linked" to the dossiers of DossierPersonne. Principal: everything. Lawyers: the alerts of the persons
+   * linked to a dossier they are assigned to (read, upload) or responsible for (validate). A person linked to NO dossier is
+   * therefore reachable by the principal only (for validation and for reading).
+   */
+  private async mayOnPerson(actor: Actor, personneId: string, permission: Permission, db: Pick<Tx, 'dossierPersonne'>): Promise<boolean> {
+    if (this.authorization.hasGlobal(actor, permission)) return true;
+    if (!this.authorization.holds(actor, permission)) return false;
+    const links = await db.dossierPersonne.findMany({
+      where: { personneId },
+      select: { dossier: { select: { avocatResponsableId: true, collaborateurs: { select: { userId: true } } } } },
+    });
+    return links.some(link => this.authorization.can(actor, permission, {
+      dossier: { responsableId: link.dossier.avocatResponsableId, collaboratorIds: link.dossier.collaborateurs.map(row => row.userId) },
+    }));
+  }
+
+  /** PERM-05.1 — alert capabilities on a person, decided by the registry from ONE read of the dossier links. */
+  private async capabilitiesOnPerson(actor: Actor, personneId: string, db: Pick<Tx, 'dossierPersonne'> = this.prisma) {
+    const actions = { alertRead: PERMISSIONS.SANCTION_ALERT_READ, alertValidate: PERMISSIONS.SANCTION_ALERT_VALIDATE, pieceUpload: PERMISSIONS.SANCTION_PIECE_UPLOAD } as const;
+    const links = this.authorization.holds(actor, PERMISSIONS.SANCTION_ALERT_READ) && !this.authorization.hasGlobal(actor, PERMISSIONS.SANCTION_ALERT_READ)
+      ? await db.dossierPersonne.findMany({ where: { personneId }, select: { dossier: { select: { avocatResponsableId: true, collaborateurs: { select: { userId: true } } } } } })
+      : [];
+    const result = { alertRead: false, alertValidate: false, pieceUpload: false };
+    for (const key of Object.keys(actions) as (keyof typeof actions)[]) {
+      const permission = actions[key];
+      result[key] = this.authorization.hasGlobal(actor, permission) || links.some(link => this.authorization.can(actor, permission, {
+        dossier: { responsableId: link.dossier.avocatResponsableId, collaboratorIds: link.dossier.collaborateurs.map(row => row.userId) },
+      }));
+    }
+    return result;
+  }
+
+  /** 404 when the person is not readable by the actor (existence hidden); 403 when readable but `permission` is not granted. */
+  private async authorizePerson(userId: string, personneId: string, permission: Permission, db: Pick<Tx, 'dossierPersonne' | 'user' | 'invitationAuthority'> = this.prisma): Promise<Actor> {
+    const actor = await this.authorization.actor(userId, db);
+    if (!await this.mayOnPerson(actor, personneId, PERMISSIONS.SANCTION_ALERT_READ, db)) throw new NotFoundException('Personne suivie introuvable.');
+    if (permission !== PERMISSIONS.SANCTION_ALERT_READ && !await this.mayOnPerson(actor, personneId, permission, db)) throw new ForbiddenException('Action non autorisée.');
+    return actor;
+  }
+
 
   private async query<T>(work: () => Promise<T>): Promise<T> {
     try { return await work(); }
@@ -119,26 +164,47 @@ export class SanctionsService {
     return { piece, bytes };
   }
 
+  /**
+   * Registry listing: principal only (free text, paginated). Lawyers get a SEARCH only: an exact match of the full name or of
+   * the identifier, at most 5 minimal results, no total, no paging — it cannot be used to enumerate or rebuild the registry.
+   */
   async listPersonnes(userId: string, input: RecherchePersonnesDto) {
     await this.assertAccess(userId);
     const dto = this.dto(RecherchePersonnesDto, input);
-    const where: Prisma.PersonneSuivieWhereInput = dto.recherche ? { nom: { contains: dto.recherche.trim(), mode: 'insensitive' } } : {};
-    const [items, total] = await this.query(() => Promise.all([
-      this.prisma.personneSuivie.findMany({ where, select: PERSON, orderBy: [{ nom: 'asc' }, { id: 'asc' }], take: dto.limit, skip: (dto.page - 1) * dto.limit }),
-      this.prisma.personneSuivie.count({ where }),
-    ]));
-    return { items, total, page: dto.page, limit: dto.limit };
+    const actor = await this.authorization.actor(userId);
+    if (this.authorization.hasGlobal(actor, PERMISSIONS.SANCTION_REGISTRY_READ)) {
+      const where: Prisma.PersonneSuivieWhereInput = dto.recherche ? { nom: { contains: dto.recherche.trim(), mode: 'insensitive' } } : {};
+      const [items, total] = await this.query(() => Promise.all([
+        this.prisma.personneSuivie.findMany({ where, select: PERSON, orderBy: [{ nom: 'asc' }, { id: 'asc' }], take: dto.limit, skip: (dto.page - 1) * dto.limit }),
+        this.prisma.personneSuivie.count({ where }),
+      ]));
+      return { items, total, page: dto.page, limit: dto.limit };
+    }
+    this.authorization.assert(actor, PERMISSIONS.SANCTION_SEARCH);
+    const term = dto.recherche?.trim().replace(/\s+/g, ' ');
+    if (!term || term.length < 3) bad('Indiquez le nom complet ou l’identifiant exact de la personne recherchée.');
+    if (dto.page !== 1) bad('Recherche à page unique.');
+    const rows = await this.query(() => this.prisma.personneSuivie.findMany({
+      where: { OR: [{ nom: { equals: term, mode: 'insensitive' } }, { identifiantValeur: { equals: term, mode: 'insensitive' } }] },
+      select: { id: true, nature: true, nom: true, identifiantType: true }, orderBy: [{ nom: 'asc' }, { id: 'asc' }], take: 5,
+    }));
+    const items = await Promise.all(rows.map(async row => ({ ...row, consultable: await this.mayOnPerson(actor, row.id, PERMISSIONS.SANCTION_ALERT_READ, this.prisma) })));
+    return { items, page: 1, limit: 5 };
   }
   async getPersonne(userId: string, id: string) {
     await this.assertAccess(userId);
-    return this.person(this.prisma, id);
+    const actor = await this.authorizePerson(userId, id, PERMISSIONS.SANCTION_ALERT_READ);
+    return { ...(await this.person(this.prisma, id)), capabilities: await this.capabilitiesOnPerson(actor, id) };
   }
   async createPersonne(userId: string, input: CreatePersonneSuivieDto) {
     await this.assertAccess(userId);
     const dto = this.dto(CreatePersonneSuivieDto, input);
+    this.authorization.assert(await this.authorization.actor(userId), PERMISSIONS.SANCTION_ALERT_CREATE);
     if (dto.identiteEtablie && (!dto.identifiantType?.trim() || !dto.identifiantValeur?.trim() || !dto.justificationIdentite?.trim())) bad('Une identité établie exige un identifiant et une justification.');
     return this.transaction(userId, async (tx) => {
       if (dto.clientId) {
+        // Linking a client requires seeing that client (no probing of out-of-scope clients).
+        await this.authorization.assertClient(await this.authorization.actor(userId, tx), PERMISSIONS.CLIENT_READ, dto.clientId, tx);
         const client = await tx.client.findUnique({ where: { id: dto.clientId }, select: { id: true, type: true } });
         if (!client) throw new NotFoundException('Client introuvable.');
         if ((dto.nature === 'MORALE') !== (client.type === 'ENTREPRISE')) bad('La nature de la personne ne correspond pas au client lié.');
@@ -156,6 +222,8 @@ export class SanctionsService {
   async patchPersonne(userId: string, id: string, input: PatchPersonneSuivieDto) {
     await this.assertAccess(userId); const dto = this.dto(PatchPersonneSuivieDto, input);
     return this.transaction(userId, async (tx) => {
+      // Identity correction conditions every later validation: principal or responsible lawyer of a linked dossier.
+      const actor = await this.authorizePerson(userId, id, PERMISSIONS.SANCTION_ALERT_VALIDATE, tx);
       const current = await this.person(tx, id); this.version(current, dto.version);
       if (await tx.signalementSanction.findFirst({ where: { personneId: id, qualification: Qualification.CONFIRMEE }, select: { id: true } })) {
         throw new ConflictException('Identité liée à une sanction confirmée : correction spécialisée nécessaire.');
@@ -168,6 +236,7 @@ export class SanctionsService {
       const established = dto.identiteEtablie ?? !!current.identiteVerifieeAt;
       if (established && (!next.identifiantType || !next.identifiantValeur || !next.justificationIdentite)) bad('Une identité établie exige un identifiant et une justification.');
       if (next.clientId) {
+        if (next.clientId !== current.clientId) await this.authorization.assertClient(actor, PERMISSIONS.CLIENT_READ, next.clientId, tx);
         const client = await tx.client.findUnique({ where: { id: next.clientId }, select: { id: true, type: true } });
         if (!client) throw new NotFoundException('Client introuvable.');
         if ((next.nature === 'MORALE') !== (client.type === 'ENTREPRISE')) bad('La nature de la personne ne correspond pas au client lié.');
@@ -184,7 +253,10 @@ export class SanctionsService {
   async linkDossier(userId: string, id: string, input: LienDossierPersonneDto) {
     await this.assertAccess(userId); const dto = this.dto(LienDossierPersonneDto, input);
     return this.transaction(userId, async (tx) => {
+      const actor = await this.authorization.actor(userId, tx);
       const person = await this.person(tx, id); this.version(person, dto.version);
+      // Linking opens the person to that dossier's team: only for a dossier the actor is assigned to (principal: any).
+      await this.authorization.assertOnVisibleDossier(actor, PERMISSIONS.SANCTION_ALERT_READ, dto.dossierId, tx);
       const dossier = await tx.dossier.findUnique({ where: { id: dto.dossierId }, select: { id: true, clientId: true } });
       if (!dossier) throw new NotFoundException('Dossier introuvable.');
       if (dto.qualite === 'CLIENT' && (!person.clientId || person.clientId !== dossier.clientId)) bad('Le lien client doit être explicite et correspondre au dossier.');
@@ -196,11 +268,13 @@ export class SanctionsService {
     });
   }
   async listDossiers(userId: string, id: string, input: PageSanctionsDto) {
-    await this.assertAccess(userId); const dto = this.dto(PageSanctionsDto, input); await this.person(this.prisma, id);
-    return this.query(() => this.prisma.dossierPersonne.findMany({ where: { personneId: id }, select: { id: true, dossierId: true, qualite: true, createdAt: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: dto.limit, skip: (dto.page - 1) * dto.limit }));
+    await this.assertAccess(userId); const dto = this.dto(PageSanctionsDto, input);
+    const actor = await this.authorizePerson(userId, id, PERMISSIONS.SANCTION_ALERT_READ); await this.person(this.prisma, id);
+    return this.query(() => this.prisma.dossierPersonne.findMany({ where: { personneId: id, dossier: this.authorization.dossierScopeWhere(actor, PERMISSIONS.DOSSIER_READ) }, select: { id: true, dossierId: true, qualite: true, createdAt: true }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: dto.limit, skip: (dto.page - 1) * dto.limit }));
   }
   async createSignalement(userId: string, personneId: string, input: CreateSanctionDto) {
     await this.assertAccess(userId); const dto = this.dto(CreateSanctionDto, input); const data = this.business(dto);
+    this.authorization.assert(await this.authorization.actor(userId), PERMISSIONS.SANCTION_ALERT_CREATE);
     return this.transaction(userId, async (tx) => {
       await this.person(tx, personneId);
       const signal = await tx.signalementSanction.create({ data: { ...data, personneId, createdById: userId, qualification: Qualification.A_VERIFIER, etatMesure: Etat.NON_DETERMINE }, select: SIGNAL });
@@ -209,7 +283,8 @@ export class SanctionsService {
     });
   }
   async listSignalements(userId: string, personneId: string, input: ListeSanctionsDto) {
-    await this.assertAccess(userId); const dto = this.dto(ListeSanctionsDto, input); await this.person(this.prisma, personneId);
+    await this.assertAccess(userId); const dto = this.dto(ListeSanctionsDto, input);
+    await this.authorizePerson(userId, personneId, PERMISSIONS.SANCTION_ALERT_READ); await this.person(this.prisma, personneId);
     const where = { personneId, qualification: dto.qualification, etatMesure: dto.etatMesure };
     const [items, total] = await this.query(() => Promise.all([
       this.prisma.signalementSanction.findMany({ where, select: SIGNAL, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: dto.limit, skip: (dto.page - 1) * dto.limit }),
@@ -218,7 +293,10 @@ export class SanctionsService {
     return { items, total, page: dto.page, limit: dto.limit };
   }
   async getSignalement(userId: string, id: string) {
-    await this.assertAccess(userId); return this.signal(this.prisma, id);
+    await this.assertAccess(userId);
+    const signal = await this.signal(this.prisma, id);
+    const actor = await this.authorizePerson(userId, signal.personneId, PERMISSIONS.SANCTION_ALERT_READ);
+    return { ...signal, capabilities: await this.capabilitiesOnPerson(actor, signal.personneId) };
   }
   private async save(tx: Tx, userId: string, current: Signal, version: number, data: Prisma.SignalementSanctionUncheckedUpdateManyInput, action: string, motif: string) {
     const changed = await tx.signalementSanction.updateMany({ where: { id: current.id, version }, data: { ...data, version: { increment: 1 } } });
@@ -231,6 +309,10 @@ export class SanctionsService {
     await this.assertAccess(userId); const dto = this.dto(PatchSanctionDto, input);
     return this.transaction(userId, async (tx) => {
       const current = await this.signal(tx, id); this.version(current, dto.version);
+      // A generic correction never bypasses validation: once qualified (confirmed / dismissed) it needs the validation
+      // right; an alert still "to verify" may be corrected by whoever may read it or by its author.
+      if (current.qualification === Qualification.A_VERIFIER && current.createdById === userId) await this.authorization.actor(userId, tx);
+      else await this.authorizePerson(userId, current.personneId, current.qualification === Qualification.A_VERIFIER ? PERMISSIONS.SANCTION_ALERT_READ : PERMISSIONS.SANCTION_ALERT_VALIDATE, tx);
       const data = this.business(dto, current);
       let verification: Prisma.SignalementSanctionUncheckedUpdateManyInput = {};
       if (current.qualification === Qualification.CONFIRMEE) {
@@ -245,6 +327,9 @@ export class SanctionsService {
     await this.assertAccess(userId); const dto = this.dto(TransitionSanctionDto, input);
     return this.transaction(userId, async (tx) => {
       const current = await this.signal(tx, id); this.version(current, dto.version);
+      // Confirm / dismiss / reopen / change the measure: principal, or responsible lawyer of a linked dossier. An alert
+      // linked to no dossier can only be validated by the principal. One internal validation, with a mandatory motive.
+      await this.authorizePerson(userId, current.personneId, PERMISSIONS.SANCTION_ALERT_VALIDATE, tx);
       let qualification = current.qualification, etatMesure = current.etatMesure;
       const data = this.business(dto, current);
       let verification: Prisma.SignalementSanctionUncheckedUpdateManyInput = {};
@@ -275,7 +360,8 @@ export class SanctionsService {
   }
   async historyList(userId: string, id: string, input: PageSanctionsDto, forPerson = false) {
     await this.assertAccess(userId); const dto = this.dto(PageSanctionsDto, input);
-    if (forPerson) await this.person(this.prisma, id); else await this.signal(this.prisma, id);
+    if (forPerson) { await this.authorizePerson(userId, id, PERMISSIONS.SANCTION_ALERT_READ); await this.person(this.prisma, id); }
+    else { const signal = await this.signal(this.prisma, id); await this.authorizePerson(userId, signal.personneId, PERMISSIONS.SANCTION_ALERT_READ); }
     return this.query(() => this.prisma.sanctionHistorique.findMany({ where: forPerson ? { personneId: id } : { signalementId: id }, select: HISTORY, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: dto.limit, skip: (dto.page - 1) * dto.limit }));
   }
   private checkFile(file: SanctionFile | undefined) {
@@ -288,6 +374,7 @@ export class SanctionsService {
   async uploadPiece(userId: string, id: string, input: DepotSanctionPieceDto, upload: SanctionFile | undefined) {
     await this.assertAccess(userId); const dto = this.dto(DepotSanctionPieceDto, input); const file = this.checkFile(upload);
     const before = await this.signal(this.prisma, id); this.version(before, dto.version);
+    await this.authorizePerson(userId, before.personneId, PERMISSIONS.SANCTION_PIECE_UPLOAD);
     const key = SANCTION_PREFIX + randomUUID();
     return this.persistPiece(userId, id, dto, file, key, () => this.query(() => this.storage.put(key, file)));
   }
@@ -325,6 +412,7 @@ export class SanctionsService {
     await this.assertAccess(userId); const dto = this.dto(PrepareSanctionPieceDto, input);
     if (!['application/pdf', 'image/png', 'image/jpeg'].includes(dto.mimeType) || dto.taille < 8 || dto.taille > SANCTION_MAX_FILE) bad('Justificatif PDF, PNG ou JPEG de 5 Mio maximum requis.');
     const before = await this.signal(this.prisma, id); this.version(before, dto.version);
+    await this.authorizePerson(userId, before.personneId, PERMISSIONS.SANCTION_PIECE_UPLOAD);
     const uploadId = newUploadId();
     const key = SANCTION_TMP_PREFIX + uploadId;
     const uploadUrl = await this.storage.presignUpload(key, dto.mimeType, dto.taille);
@@ -357,6 +445,8 @@ export class SanctionsService {
     } catch (error) { await discard(); throw error; }
     const business = { version: Number(claim.data.version), motif: String(claim.data.motif), referenceSource: String(claim.data.referenceSource) };
     const before = await this.signal(this.prisma, id); this.version(before, business.version);
+    // Re-checked at confirmation: the assignment may have been withdrawn since the announcement.
+    await this.authorizePerson(userId, before.personneId, PERMISSIONS.SANCTION_PIECE_UPLOAD);
     let first: boolean;
     try { first = await this.storage.claimMarker(claim.marker); } catch { throw new ServiceUnavailableException('Stockage du justificatif indisponible.'); }
     if (!first) throw new ConflictException('Cet envoi a déjà été confirmé.');
@@ -366,14 +456,17 @@ export class SanctionsService {
     } finally { await discard(); }
   }
   async listPieces(userId: string, id: string, input: PageSanctionsDto) {
-    await this.assertAccess(userId); const dto = this.dto(PageSanctionsDto, input); await this.signal(this.prisma, id);
+    await this.assertAccess(userId); const dto = this.dto(PageSanctionsDto, input);
+    const signal = await this.signal(this.prisma, id); await this.authorizePerson(userId, signal.personneId, PERMISSIONS.SANCTION_ALERT_READ);
     return this.query(() => this.prisma.sanctionPiece.findMany({ where: { signalementId: id }, select: PIECE, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: dto.limit, skip: (dto.page - 1) * dto.limit }));
   }
   async downloadPiece(userId: string, id: string, pieceId: string) {
-    await this.assertAccess(userId); await this.signal(this.prisma, id);
+    await this.assertAccess(userId);
+    const signal = await this.signal(this.prisma, id); await this.authorizePerson(userId, signal.personneId, PERMISSIONS.SANCTION_ALERT_READ);
     const { piece, bytes } = await this.proof(this.prisma, id, pieceId);
     // Re-check after storage IO, before returning any sensitive bytes.
     await this.assertAccess(userId);
+    await this.authorizePerson(userId, signal.personneId, PERMISSIONS.SANCTION_ALERT_READ);
     return { bytes, mimeType: piece.mimeType, id: piece.id };
   }
 }

@@ -96,6 +96,46 @@ export class S3Service {
     }), { expiresIn: 300, signableHeaders: new Set(['content-type', 'content-length', 'if-none-match']) });
   }
 
+  /**
+   * PERM-05.1 — signed PUT of an administrative piece. The SIGNATURE covers `content-length` (exact announced size: the body
+   * sent by the browser is framed by that same header, so any other size is refused by the storage with a signature error),
+   * `content-type` (the checked type) and `if-none-match: *` (an existing object is never overwritten). Same mechanism as the
+   * contracts and documents. The stored object is still verified (HEAD) when the piece is registered: that remains the authority.
+   */
+  getUserPieceUploadUrl(key: string, contentType: string, size: number) {
+    this.assertGenericKey(key);
+    return getSignedUrl(this.client, new PutObjectCommand({
+      Bucket: this.bucket, Key: key, ContentType: contentType, ContentLength: size, IfNoneMatch: '*',
+    }), { expiresIn: 300, signableHeaders: new Set(['content-type', 'content-length', 'if-none-match']) });
+  }
+
+  /**
+   * PERM-05.1 — removes ABANDONED administrative-piece uploads: objects whose key has the server-generated shape
+   * users/<owner>/pieces/<uuid>.<ext>, older than `olderThanMs`, and referenced by NO piece record (`deleteIfUnreferenced`, which calls `remove` only in that case and reports it). Historical keys
+   * (users/<owner>/pieces/<uuid>-<filename>), anything referenced, and anything outside that exact shape are never touched.
+   */
+  async purgeAbandonedUserPieces(
+    olderThanMs: number,
+    deleteIfUnreferenced: (key: string, remove: () => Promise<void>) => Promise<boolean>,
+    now = Date.now(),
+    limit = 200,
+  ): Promise<number> {
+    const generated = new RegExp('^users/[A-Za-z0-9_-]{1,64}/pieces/' + UUID + '\\.[a-z]{2,4}$');
+    let removed = 0;
+    let token: string | undefined;
+    do {
+      const page = await this.client.send(new ListObjectsV2Command({ Bucket: this.bucket, Prefix: 'users/', ContinuationToken: token, MaxKeys: 200 }));
+      for (const object of page.Contents ?? []) {
+        if (removed >= limit) return removed;
+        if (!object.Key || !object.LastModified || now - object.LastModified.getTime() < olderThanMs || !generated.test(object.Key)) continue;
+        const key = object.Key;
+        if (await deleteIfUnreferenced(key, async () => { await this.deleteStoredObject(key); })) removed += 1;
+      }
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token);
+    return removed;
+  }
+
   async getDocumentObjectInfo(key: string) {
     this.assertGenericKey(key);
     const object = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));

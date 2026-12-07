@@ -3,15 +3,17 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from 'crypto';
 import { toE164 } from '../../../common/phone/phone';
 import { validateSync } from 'class-validator';
 import { PrismaService } from '../../../prisma/prisma.service';
-import { ClientType, Prisma, Role } from '../../../../generated/prisma/client';
+import { ClientType, Prisma } from '../../../../generated/prisma/client';
 import { CreateClientDto } from '../dto/create-client.dto';
+import { AuthorizationService } from '../../../common/authorization/authorization.service';
+import { PERMISSIONS } from '../../../common/authorization/permissions';
 import { IMPORT_LIMITS, ImportUpload, RawClientRow, readClientWorkbook } from './client-workbook';
 
 export type ImportRow = { line: number; data: CreateClientDto; status: 'valid' | 'invalid' | 'duplicate' | 'created' | 'skipped'; errors: string[] };
 export type ImportReport = { rows: ImportRow[]; totals: Record<ImportRow['status'] | 'total', number>; batchId?: string };
 type IdentityClient = Pick<CreateClientDto, 'type' | 'nom' | 'email' | 'numeroContribuable'>;
 type Ticket = { version: 1; owner: string; hash: string; nonce: string; expires: number; eligible: number[] };
-type Db = Pick<Prisma.TransactionClient, 'user' | 'clientImport' | 'clientImportIdentity' | '$queryRaw'>;
+type Db = Pick<Prisma.TransactionClient, 'user' | 'invitationAuthority' | 'client' | 'clientImport' | 'clientImportIdentity' | '$queryRaw'>;
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 const normalize = (value?: string | null) => value?.trim().replace(/\s+/g, ' ').toLowerCase() || '';
 export function clientIdentityKeys(data: IdentityClient): string[] {
@@ -28,11 +30,12 @@ function report(rows: ImportRow[], batchId?: string): ImportReport {
 
 @Injectable()
 export class ClientImportService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly authorization: AuthorizationService) {}
 
   async assertPermission(db: Db, userId: string) {
-    const user = await db.user.findUnique({ where: { id: userId }, select: { role: true, active: true } });
-    if (!user?.active || user.role !== Role.AVOCAT) throw new ForbiddenException('L’import de clients est réservé aux avocats actifs.');
+    // PERM-03.2 — import = client creation: principal, lawyers, accountant, secretariat (account and role read from the database).
+    const actor = await this.authorization.actor(userId, db).catch(() => null);
+    if (!actor || !this.authorization.can(actor, PERMISSIONS.CLIENT_IMPORT)) throw new ForbiddenException('L’import de clients n’est pas autorisé pour votre profil.');
   }
 
   private secret(): Buffer {
@@ -59,7 +62,7 @@ export class ClientImportService {
     return ticket;
   }
 
-  private async classify(raw: RawClientRow[], db: Db): Promise<ImportRow[]> {
+  private async classify(raw: RawClientRow[], db: Db, userId: string): Promise<ImportRow[]> {
     const seen = new Map<string, number>();
     const rows: ImportRow[] = raw.map((row) => {
       const cells = row.cells;
@@ -102,8 +105,21 @@ export class ClientImportService {
     const keys = candidates.flatMap((row) => clientIdentityKeys(row.data));
     const claimed = await db.clientImportIdentity.findMany({ where: { key: { in: keys } }, select: { key: true } });
     const existingKeys = new Set([...existing.flatMap(clientIdentityKeys), ...claimed.map((entry) => entry.key)]);
+    // PERM-03.4 — a collision with a client OUTSIDE the actor's scope (another lawyer's client, an earlier import by someone
+    // else) must not confirm that this client exists: such a row is reported with a neutral message and is not importable.
+    // Rows colliding with a client the actor can already read keep the explicit duplicate report.
+    const actor = await this.authorization.actor(userId, db);
+    let visibleKeys: Set<string> | null = null;
+    if (!this.authorization.hasGlobal(actor, PERMISSIONS.CLIENT_READ)) {
+      const visible = await db.client.findMany({ where: this.authorization.clientScopeWhere(actor, PERMISSIONS.CLIENT_READ), select: { type: true, nom: true, email: true, numeroContribuable: true } });
+      visibleKeys = new Set(visible.flatMap((client) => clientIdentityKeys(client as IdentityClient)));
+    }
     for (const row of candidates) if (clientIdentityKeys(row.data).some((key) => existingKeys.has(key))) {
-      row.status = 'duplicate'; row.errors.push('Client déjà présent en base ou déjà importé. Aucun écrasement.');
+      if (visibleKeys && !clientIdentityKeys(row.data).some((key) => visibleKeys!.has(key))) {
+        row.status = 'skipped'; row.errors.push('Ligne non importée : vérification nécessaire auprès du responsable du cabinet.');
+      } else {
+        row.status = 'duplicate'; row.errors.push('Client déjà présent en base ou déjà importé. Aucun écrasement.');
+      }
     }
     return rows;
   }
@@ -113,7 +129,7 @@ export class ClientImportService {
     const raw = await readClientWorkbook(file);
     const fileHash = hash(file.buffer);
     if (await this.prisma.clientImport.findUnique({ where: { fileHash }, select: { id: true } })) throw new ConflictException('Ce fichier a déjà été confirmé. Aucun nouvel import.');
-    const rows = await this.classify(raw, this.prisma);
+    const rows = await this.classify(raw, this.prisma, userId);
     const expires = Date.now() + 15 * 60 * 1000;
     const token = this.sign({ version: 1, owner: userId, hash: fileHash, nonce: randomUUID(), expires, eligible: rows.filter((row) => row.status === 'valid').map((row) => row.line) });
     return { ...report(rows), token, expiresAt: new Date(expires).toISOString() };
@@ -137,7 +153,7 @@ export class ClientImportService {
           return prior.report as unknown as ImportReport;
         }
         if (await tx.clientImport.findUnique({ where: { fileHash: ticket.hash } })) throw new ConflictException('Ce fichier a déjà été importé.');
-        const rows = await this.classify(raw, tx);
+        const rows = await this.classify(raw, tx, userId);
         const eligible = new Set(ticket.eligible);
         for (const row of rows) if (row.status === 'valid' && !eligible.has(row.line)) {
           row.status = 'skipped'; row.errors.push('Ligne non validée à la prévisualisation.');
@@ -145,7 +161,7 @@ export class ClientImportService {
         const valid = rows.filter((row) => row.status === 'valid');
         if (!ticket.eligible.length) throw new BadRequestException('Aucune ligne valide à confirmer.');
         if (valid.length) {
-          const created = await tx.client.createManyAndReturn({ data: valid.map((row) => row.data), select: { id: true, type: true, nom: true, email: true, numeroContribuable: true } });
+          const created = await tx.client.createManyAndReturn({ data: valid.map((row) => ({ ...row.data, createdById: userId })), select: { id: true, type: true, nom: true, email: true, numeroContribuable: true } });
           await tx.clientImportIdentity.createMany({ data: created.flatMap((client) => clientIdentityKeys(client).map((key) => ({ key, clientId: client.id }))) });
           await tx.activityLog.createMany({ data: created.map((client) => ({ userId, action: 'CLIENT_CREE', entityType: 'Client', entityId: client.id, metadata: { importId: ticket.nonce } })) });
           valid.forEach((row) => { row.status = 'created'; });

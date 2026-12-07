@@ -1,3 +1,6 @@
+// PERM-03.4 — DEPRECATED and UNWIRED: no production module, guard or service uses this class any more; every financial decision
+// comes from the central AuthorizationService (permissions.ts). It is kept ONLY as the role-matrix oracle of two legacy
+// equivalence suites (finance-f04-7-2b / 2c). Never inject it again; delete it together with those two references.
 import {
     ForbiddenException,
     Injectable,

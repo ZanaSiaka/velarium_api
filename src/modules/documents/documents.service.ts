@@ -1,16 +1,18 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
-import { Role, Prisma } from '../../../generated/prisma/client';
+import { Prisma } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { S3Service } from '../../common/s3/s3.service';
 import { DOSSIER_REFERENCE_SELECT } from '../../common/dossier-projections';
 import { ActivityLogService } from '../activity-log/activity-log.service';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { Actor, PERMISSIONS, Permission } from '../../common/authorization/permissions';
 import { PresignUploadDto } from './dto/presign-upload.dto';
 import { CreateDocumentDto } from './dto/create-document.dto';
 
 const DOCUMENT_SELECT = {
   id: true, nom: true, dossierId: true, storageKey: true, taille: true, type: true, visibilite: true,
-  uploadedById: true, createdAt: true,
+  uploadedById: true, createdAt: true, deletedAt: true,
   dossier: { select: DOSSIER_REFERENCE_SELECT },
   uploadedBy: { select: { id: true, name: true } },
 } satisfies Prisma.DocumentSelect;
@@ -18,18 +20,19 @@ type UploadClaim = { userId: string; dossierId: string; key: string; nom: string
 
 @Injectable()
 export class DocumentsService {
-  constructor(private readonly prisma: PrismaService, private readonly s3: S3Service, private readonly activityLog: ActivityLogService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly s3: S3Service,
+    private readonly activityLog: ActivityLogService,
+    private readonly authorization: AuthorizationService,
+  ) {}
 
-  private async actor(userId?: string) {
-    if (!userId) throw new UnauthorizedException('Authentification requise.');
-    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: { id: true, role: true, active: true } });
-    if (!user?.active) throw new UnauthorizedException('Compte absent ou inactif.');
-    // Validated policy: global internal dossier access, without an assignment restriction.
-    return user;
-  }
+  /** PERM-03.2 — account, role and principal read from the database; access is decided per dossier (assignment). */
+  private actor(userId?: string) { return this.authorization.actor(userId); }
 
-  private async dossier(id: string) {
-    if (!await this.prisma.dossier.findUnique({ where: { id }, select: { id: true } })) throw new NotFoundException('Dossier introuvable.');
+  /** 404 when the dossier does not exist or is outside the actor's scope; 403 when `permission` is not granted on it. */
+  private async dossier(actor: Actor, permission: Permission, id: string) {
+    return this.authorization.assertOnVisibleDossier(actor, permission, id);
   }
 
   private validKey(key: string, dossierId: string) {
@@ -88,7 +91,7 @@ export class DocumentsService {
   }
 
   async presignUpload(dto: PresignUploadDto, userId?: string) {
-    const user = await this.actor(userId); await this.dossier(dto.dossierId);
+    const user = await this.actor(userId); await this.dossier(user, PERMISSIONS.DOCUMENT_UPLOAD, dto.dossierId);
     const nom = this.filename(dto.filename), type = dto.contentType?.trim().toLowerCase();
     this.size(dto.taille);
     if (!type || !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(type)) throw new BadRequestException('Type MIME invalide.');
@@ -100,31 +103,40 @@ export class DocumentsService {
   }
 
   async findAll(dossierId: string | undefined, userId?: string) {
-    const user = await this.actor(userId); if (dossierId) await this.dossier(dossierId);
+    const user = await this.actor(userId);
+    if (dossierId) await this.dossier(user, PERMISSIONS.DOCUMENT_READ, dossierId);
     const documents = await this.prisma.document.findMany({
-      where: { ...(dossierId ? { dossierId } : {}), NOT: { storageKey: { startsWith: 'sanctions-private/' } } },
+      where: {
+        ...(dossierId ? { dossierId } : {}), deletedAt: null, NOT: { storageKey: { startsWith: 'sanctions-private/' } },
+        dossier: this.authorization.dossierScopeWhere(user, PERMISSIONS.DOCUMENT_READ),
+      },
       orderBy: { createdAt: 'desc' }, select: DOCUMENT_SELECT,
     });
+    // PERM-05.1 — one query for every dossier of the page; the decision is the registry's, never rebuilt by the client.
+    const contexts = await this.authorization.dossierContexts(documents.map(document => document.dossierId));
     return documents.map(document => {
       let canRead = true;
       // Keep legacy metadata visible; never sign an out-of-scope key automatically.
       try { this.validKey(document.storageKey, document.dossierId); } catch { canRead = false; }
       const { storageKey, ...safe } = document;
-      return { ...safe, canRead, canDelete: canRead && (user.role === Role.AVOCAT || document.uploadedById === user.id) };
+      const capabilities = this.authorization.documentCapabilities(user, contexts.get(document.dossierId));
+      return { ...safe, canRead, canDelete: canRead && capabilities.delete, capabilities: { ...capabilities, download: canRead && capabilities.download } };
     });
   }
 
-  private async accessible(id: string, userId?: string) {
+  /** A live (not deleted) document the actor may act on with `permission`; anything else is a 404. */
+  private async accessible(id: string, userId: string | undefined, permission: Permission, includeDeleted = false) {
     const user = await this.actor(userId);
     const document = await this.prisma.document.findUnique({ where: { id } });
-    if (!document) throw new NotFoundException('Document introuvable.');
-    await this.dossier(document.dossierId);
+    if (!document || (!includeDeleted && document.deletedAt) || (includeDeleted && !document.deletedAt)) throw new NotFoundException('Document introuvable.');
+    // The permission is checked against the CURRENT assignment of the document's dossier, before any signed URL.
+    await this.dossier(user, permission, document.dossierId);
     this.validKey(document.storageKey, document.dossierId);
     return { document, user };
   }
 
   async create(dto: CreateDocumentDto, userId?: string) {
-    const user = await this.actor(userId); await this.dossier(dto.dossierId);
+    const user = await this.actor(userId); await this.dossier(user, PERMISSIONS.DOCUMENT_UPLOAD, dto.dossierId);
     const claim = this.claim(dto.uploadToken);
     this.validKey(dto.storageKey, dto.dossierId);
     if (claim.userId !== user.id || claim.dossierId !== dto.dossierId || claim.key !== dto.storageKey ||
@@ -140,7 +152,7 @@ export class DocumentsService {
       document = await this.prisma.$transaction(async tx => {
         if (await tx.document.findFirst({ where: { storageKey: dto.storageKey }, select: { id: true } })) throw new ConflictException('Cet upload est déjà enregistré.');
         return tx.document.create({ data: { nom: claim.nom, dossierId: claim.dossierId, storageKey: claim.key,
-          taille: object.taille, type: object.type, visibilite: dto.visibilite, uploadedById: user.id }, select: DOCUMENT_SELECT });
+          taille: object.taille, type: object.type, visibilite: 'INTERNE', uploadedById: user.id }, select: DOCUMENT_SELECT });
       }, { isolationLevel: 'Serializable' });
     } catch (error) {
       if (error && typeof error === 'object' && 'code' in error && error.code === 'P2034') throw new ConflictException('Confirmation simultanée. Rechargez la liste des documents.');
@@ -152,29 +164,55 @@ export class DocumentsService {
   }
 
   private async readUrl(id: string, userId: string, preview: boolean) {
-    const { document } = await this.accessible(id, userId);
+    const { document, user } = await this.accessible(id, userId, preview ? PERMISSIONS.DOCUMENT_READ : PERMISSIONS.DOCUMENT_DOWNLOAD);
     const object = await this.object(document.storageKey);
     const url = await this.s3.getDocumentReadUrl(document.storageKey, object.type || 'application/octet-stream', this.filename(document.nom), preview);
     await this.prisma.documentConsultation.create({ data: { documentId: id, userId } });
+    await this.activityLog.log({ userId: user.id, action: preview ? 'DOCUMENT_CONSULTE' : 'DOCUMENT_TELECHARGE', entityType: 'Document', entityId: id, dossierId: document.dossierId });
     return { url };
   }
   getDownloadUrl(id: string, userId: string) { return this.readUrl(id, userId, false); }
   getViewUrl(id: string, userId: string) { return this.readUrl(id, userId, true); }
 
+  /** Logical deletion (trash): principal or responsible lawyer. The record and the stored object are KEPT. */
   async remove(id: string, userId?: string) {
-    const { document, user } = await this.accessible(id, userId);
-    if (document.uploadedById !== user.id && user.role !== Role.AVOCAT) throw new ForbiddenException('Suppression réservée à l’auteur du dépôt ou à un avocat actif.');
-    try { await this.s3.deleteObject(document.storageKey); }
-    catch { throw new ServiceUnavailableException('Suppression du fichier momentanément indisponible.'); }
-    await this.prisma.document.delete({ where: { id } });
+    const { document, user } = await this.accessible(id, userId, PERMISSIONS.DOCUMENT_DELETE);
+    const updated = await this.prisma.document.updateMany({ where: { id, deletedAt: null }, data: { deletedAt: new Date(), deletedById: user.id } });
+    if (!updated.count) throw new NotFoundException('Document introuvable.');
+    await this.activityLog.log({ userId: user.id, action: 'DOCUMENT_MIS_A_LA_CORBEILLE', entityType: 'Document', entityId: id, dossierId: document.dossierId });
     return { success: true };
   }
 
+  async restore(id: string, userId?: string) {
+    const { document, user } = await this.accessible(id, userId, PERMISSIONS.DOCUMENT_RESTORE, true);
+    const updated = await this.prisma.document.updateMany({ where: { id, NOT: { deletedAt: null } }, data: { deletedAt: null, deletedById: null } });
+    if (!updated.count) throw new NotFoundException('Document introuvable.');
+    await this.activityLog.log({ userId: user.id, action: 'DOCUMENT_RESTAURE', entityType: 'Document', entityId: id, dossierId: document.dossierId });
+    return { success: true };
+  }
+
+  /** Trash listing: principal (all) and responsible lawyers (their dossiers). */
+  async findTrash(dossierId: string | undefined, userId?: string) {
+    const user = await this.actor(userId);
+    if (!this.authorization.holds(user, PERMISSIONS.DOCUMENT_TRASH_READ)) throw new ForbiddenException('Action non autorisée.');
+    if (dossierId) await this.dossier(user, PERMISSIONS.DOCUMENT_TRASH_READ, dossierId);
+    const documents = await this.prisma.document.findMany({
+      where: {
+        ...(dossierId ? { dossierId } : {}), NOT: [{ deletedAt: null }, { storageKey: { startsWith: 'sanctions-private/' } }],
+        dossier: this.authorization.dossierScopeWhere(user, PERMISSIONS.DOCUMENT_TRASH_READ),
+      },
+      orderBy: { deletedAt: 'desc' }, select: { ...DOCUMENT_SELECT, deletedById: true },
+    });
+    const contexts = await this.authorization.dossierContexts(documents.map(document => document.dossierId));
+    return documents.map(({ storageKey, ...safe }) => ({ ...safe, capabilities: this.authorization.documentCapabilities(user, contexts.get(safe.dossierId)) }));
+  }
+
   async findFolders(userId?: string) {
-    await this.actor(userId);
+    const user = await this.actor(userId);
+    const live = { deletedAt: null, NOT: { storageKey: { startsWith: 'sanctions-private/' } } };
     const dossiers = await this.prisma.dossier.findMany({
-      where: { documents: { some: { NOT: { storageKey: { startsWith: 'sanctions-private/' } } } } },
-      select: { ...DOSSIER_REFERENCE_SELECT, _count: { select: { documents: { where: { NOT: { storageKey: { startsWith: 'sanctions-private/' } } } } } } },
+      where: { AND: [this.authorization.dossierScopeWhere(user, PERMISSIONS.DOCUMENT_READ)], documents: { some: live } },
+      select: { ...DOSSIER_REFERENCE_SELECT, _count: { select: { documents: { where: live } } } },
     });
     return dossiers.map(dossier => ({ id: dossier.id, reference: dossier.reference, natureAffaire: dossier.natureAffaire,
       typeDossier: dossier.typeDossier, documentCount: dossier._count.documents }));

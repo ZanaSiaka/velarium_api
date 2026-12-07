@@ -15,20 +15,20 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { ProvisionsService } from '../src/modules/provisions/provisions.service';
 import { FacturesService } from '../src/modules/factures/factures.service';
 import { DossiersService } from '../src/modules/dossiers/dossiers.service';
+import { authzFor, roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 const PARALLEL = 8;
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const permissions = new FinancePermissionService();
-const finance = new FinanceService(prisma, activityLog, permissions);
-const provisions = new ProvisionsService(prisma, permissions, {} as any); // F04.5: no imputation withdrawal here
-const factures = new FacturesService(prisma, activityLog);
-const dossiers = new DossiersService(prisma, activityLog, permissions);
+const finance = new FinanceService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, {} as any, authzFor(prisma)); // F04.5: no imputation withdrawal here
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const dossiers = new DossiersService(prisma, activityLog, authzFor(prisma));
 
 const ids = { user: '', client: '', dossier: '', accountA: '', accountB: '' };
 
@@ -37,6 +37,8 @@ before(async () => {
   assert.equal(db.db, 'velarium_f03_test');
   assert.equal(Number(db.port), Number(TEST_PORT));
   const user = await prisma.user.create({ data: { name: 'Comptable test', email: `f03-${randomUUID()}@test.local`, passwordHash: 'x', role: 'AVOCAT' } });
+  // PERM-03.4: the fixture actor is the cabinet's principal (global finance and dossier rights, read from the database).
+  await prisma.invitationAuthority.create({ data: { id: 'cabinet', principalUserId: user.id, version: 1, designationReference: 'F03-TEST' } });
   const client = await prisma.client.create({ data: { nom: 'Client test' } });
   const dossier = await prisma.dossier.create({ data: { reference: `F03-${Date.now()}`, clientId: client.id, avocatResponsableId: user.id, natureAffaire: 'Conseil', typeDossier: 'CIVIL' } });
   const accountA = await prisma.caisse.create({ data: { nom: 'Banque test', type: 'BANCAIRE', devise: 'XOF', soldeInitial: '1000000.00', moyensOperation: ['VIREMENT', 'CHEQUE'] } });
@@ -62,12 +64,12 @@ test(`PG — mouvement manuel : ${PARALLEL} requêtes concurrentes, même clé �
 });
 
 test(`PG — transfert : ${PARALLEL} requêtes concurrentes, même clé → 1 transfert ; soldes exacts`, async () => {
-  const before = await finance.findCaisses('AVOCAT' as any);
+  const before = await finance.findCaisses('AVOCAT' as any, await acctId());
   const key = randomUUID();
   const dto = { type: 'TRANSFERT', montant: 500, categorie: 'AUTRE', caisseId: ids.accountA, caisseDestinationId: ids.accountB, date: '2026-11-20' } as any;
   const results = await settle(Array.from({ length: PARALLEL }, () => finance.createManualMouvement(dto, ids.user, 'AVOCAT' as any, key)));
   assert.deepEqual(reasons(results), []);
-  const after = await finance.findCaisses('AVOCAT' as any);
+  const after = await finance.findCaisses('AVOCAT' as any, await acctId());
   const delta = (id: string) => Number(after.find(a => a.id === id)!.soldeExact) - Number(before.find(a => a.id === id)!.soldeExact);
   assert.equal(delta(ids.accountA), -500);
   assert.equal(delta(ids.accountB), 500);
@@ -130,7 +132,7 @@ test('PG — dépense de dossier : mécanisme existant, requêtes concurrentes �
 });
 
 test('PG — cohérence finale : solde recalculé en SQL identique à celui de l’application', async () => {
-  const accounts = await finance.findCaisses('AVOCAT' as any);
+  const accounts = await finance.findCaisses('AVOCAT' as any, await acctId());
   for (const account of accounts) {
     const [row] = await prisma.$queryRaw<{ solde: string }[]>`
       SELECT (c."soldeInitial"

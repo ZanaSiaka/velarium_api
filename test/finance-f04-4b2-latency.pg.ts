@@ -19,13 +19,15 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
 import { InvitationAuthorizationService } from '../src/modules/auth/invitations/invitation-authorization.service';
 import { FacturesService } from '../src/modules/factures/factures.service';
 import { FINANCE_READ_TIMEOUT_MESSAGE, FINANCE_TRANSACTION_TIMEOUT_CODE, FINANCE_WRITE_TIMEOUT_MESSAGE, financeReadTransaction, readTreasuryAccounts, treasuryTransaction } from '../src/common/finance/treasury';
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 /**
  * Latency injected before each round trip, serialised per pg client (like a real remote link).
@@ -69,11 +71,9 @@ const client = new PrismaClient({ adapter: new PrismaPg(remotePool()), log: [{ e
 (client as any).$on('query', (event: { query: string }) => queries.push(event.query));
 const prisma = client as unknown as PrismaService;
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellations = new FinanceCancellationService(prisma, activityLog,
-  new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma)), financePermissions);
-const finance = new FinanceService(prisma, activityLog, financePermissions);
-const factures = new FacturesService(prisma, activityLog);
+const cancellations = new FinanceCancellationService(prisma, activityLog, new FinanceCancellationPermissionService(prisma, authzFor(prisma)));
+const finance = new FinanceService(prisma, activityLog, authzFor(prisma));
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
 
 const MOTIF = 'Règlement saisi sur la mauvaise facture';
 let comptable = '', bank = '', clientId = '', principal = '';
@@ -99,7 +99,7 @@ async function paidInvoice(payments: number) {
   }
   return { factureId: fac.id as string, payments: ids };
 }
-const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any)).soldeExact;
+const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact;
 
 before(async () => {
   const [db] = await prisma.$queryRaw<{ db: string }[]>`SELECT current_database() AS db`;
@@ -182,7 +182,7 @@ test('Latence distante simulée (150 ms par aller-retour) : aperçu rapide (F04.
   assert.equal(await prisma.annulationFinanciere.count({ where: { cible: 'PAIEMENT', cibleId: payments[1] } }), 1);
   // Exact balances: the counter-entry removes exactly the payment amount.
   assert.equal(await balance(bank), (Number(before) - 100).toFixed(2));
-  const invoice: any = await factures.findOne(factureId);
+  const invoice: any = await factures.findOne(factureId, await acctId());
   assert.deepEqual([invoice.statut, invoice.montants.totalRegle, invoice.montants.solde], ['PARTIELLEMENT_PAYEE', '200.00', '980.00']);
 });
 
@@ -222,8 +222,8 @@ test('Diagnostic — origine des requêtes concurrentes sur une connexion transa
 
 test('F04.5a — provision : allers-retours SQL (local et 150 ms), budgets, P2028 contrôlé sur l’aperçu', { timeout: 240_000 }, async () => {
   const { ProvisionsService } = await import('../src/modules/provisions/provisions.service');
-  const cancelPerms = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-  const provisions = new ProvisionsService(prisma, financePermissions, cancelPerms);
+  const cancelPerms = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+  const provisions = new ProvisionsService(prisma, cancelPerms, authzFor(prisma));
   const dossier = (await prisma.dossier.create({ data: { reference: `F045L-${randomUUID().slice(0, 8)}`, clientId, avocatResponsableId: principal, natureAffaire: 'Conseil', typeDossier: 'CIVIL' } })).id;
   const newProvision = async () => (await provisions.create({ dossierId: dossier, montant: 100, caisseId: bank, moyenPaiement: 'VIREMENT', datePaiement: '2026-11-20' } as any, comptable, randomUUID()) as any).id as string;
   const p1 = await newProvision(), p2 = await newProvision();

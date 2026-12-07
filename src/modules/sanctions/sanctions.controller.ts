@@ -1,9 +1,8 @@
 import { Body, CallHandler, Controller, ExecutionContext, Get, Header, HttpCode, Injectable, NestInterceptor, Param, Patch, Post, Query, StreamableFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { Role } from '../../../generated/prisma/client';
-import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser, CurrentUserPayload } from '../../common/decorators/current-user.decorator';
 import { SanctionsGuard } from './sanctions.guard';
+import { SanctionSearchRateLimitGuard } from './sanction-search-rate-limit.guard';
 import { SanctionsService } from './sanctions.service';
 import { ConfirmSanctionPieceDto, CreatePersonneSuivieDto, CreateSanctionDto, PrepareSanctionPieceDto, LienDossierPersonneDto, ListeSanctionsDto, PageSanctionsDto, PatchPersonneSuivieDto, PatchSanctionDto, RecherchePersonnesDto, TransitionSanctionDto } from './sanctions.dto';
 
@@ -15,12 +14,14 @@ export class SanctionsNoStoreInterceptor implements NestInterceptor {
   }
 }
 
-@ApiTags('sanctions') @ApiBearerAuth() @Roles(Role.AVOCAT) @UseGuards(SanctionsGuard)
+@ApiTags('sanctions') @ApiBearerAuth() @UseGuards(SanctionsGuard)
 @Controller('personnes-suivies')
 @UseInterceptors(SanctionsNoStoreInterceptor)
 export class PersonnesSuiviesController {
   constructor(private readonly sanctions: SanctionsService) {}
-  @Get() list(@CurrentUser() user: CurrentUserPayload, @Query() dto: RecherchePersonnesDto) { return this.sanctions.listPersonnes(user.id, dto); }
+  // PERM-03.4 — the search is a name lookup into sensitive data: bounded per user and per client address (429 + Retry-After).
+  @Get() @UseGuards(SanctionSearchRateLimitGuard)
+  list(@CurrentUser() user: CurrentUserPayload, @Query() dto: RecherchePersonnesDto) { return this.sanctions.listPersonnes(user.id, dto); }
   @Post() create(@CurrentUser() user: CurrentUserPayload, @Body() dto: CreatePersonneSuivieDto) { return this.sanctions.createPersonne(user.id, dto); }
   @Get(':id/sanctions') sanctionsList(@CurrentUser() user: CurrentUserPayload, @Param('id') id: string, @Query() dto: ListeSanctionsDto) { return this.sanctions.listSignalements(user.id, id, dto); }
   @Post(':id/sanctions') createSanction(@CurrentUser() user: CurrentUserPayload, @Param('id') id: string, @Body() dto: CreateSanctionDto) { return this.sanctions.createSignalement(user.id, id, dto); }
@@ -31,7 +32,7 @@ export class PersonnesSuiviesController {
   @Patch(':id') patch(@CurrentUser() user: CurrentUserPayload, @Param('id') id: string, @Body() dto: PatchPersonneSuivieDto) { return this.sanctions.patchPersonne(user.id, id, dto); }
 }
 
-@ApiTags('sanctions') @ApiBearerAuth() @Roles(Role.AVOCAT) @UseGuards(SanctionsGuard)
+@ApiTags('sanctions') @ApiBearerAuth() @UseGuards(SanctionsGuard)
 @Controller('sanctions')
 @UseInterceptors(SanctionsNoStoreInterceptor)
 export class SanctionsController {

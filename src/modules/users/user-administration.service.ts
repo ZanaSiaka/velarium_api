@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { ActivityLogService } from '../activity-log/activity-log.service';
 import { AuthSessionService } from '../auth/login-security/auth-session.service';
 import { LoginChallengeService } from '../auth/login-security/login-challenge.service';
 import { Prisma, Role } from '../../../generated/prisma/client';
@@ -29,7 +30,20 @@ export class UserAdministrationService {
     // DEV-01.4 — mandatory 2FA: deactivation also revokes sessions and challenges.
     private readonly challenges: LoginChallengeService,
     private readonly sessions: AuthSessionService,
+    // PERM-03.4 — refused administrative attempts are journalised (no confidential detail).
+    private readonly activityLog: ActivityLogService,
   ) {}
+
+  /** Journals a refused administrative operation outside the (rolled back) transaction; the refusal is always re-thrown. */
+  private async refusals<T>(operation: string, actorId: string, targetId: string, action: () => Promise<T>): Promise<T> {
+    try { return await action(); }
+    catch (error) {
+      if (error instanceof ForbiddenException) {
+        await this.activityLog.log({ userId: actorId, action: 'ACCES_REFUSE', entityType: 'User', entityId: targetId, metadata: { operation } }).catch(() => undefined);
+      }
+      throw error;
+    }
+  }
 
   private run<T>(actorId: string, targetId: string, mutate: (context: Context) => Promise<T>) {
     return invitationTransaction(this.prisma, async tx => {
@@ -60,7 +74,7 @@ export class UserAdministrationService {
   async changeRole(actorId: string, targetId: string, role: Role) {
     // Explicit matrix of AUTH-02.1: a future enum value is never assignable implicitly.
     if (!PRINCIPAL_ASSIGNABLE_ROLES.includes(role)) throw new BadRequestException('Rôle non attribuable.');
-    return this.run(actorId, targetId, async ({ tx, capabilities, target, pending }) => {
+    return this.refusals('changement de rôle', actorId, targetId, () => this.run(actorId, targetId, async ({ tx, capabilities, target, pending }) => {
       if (!target.active) throw new ConflictException('Réactivez d’abord ce compte avant de modifier son rôle.');
       if (target.role === role) throw new ConflictException('Ce compte possède déjà ce rôle.');
       const user = await tx.user.update({ where: { id: target.id }, data: { role }, select: PUBLIC_USER_SELECT });
@@ -70,11 +84,11 @@ export class UserAdministrationService {
         ? await revokeInvitationCapabilitiesOf(tx, { userId: target.id, actorId, currentAuthorityVersion: capabilities.authorityVersion, pending })
         : { delegationsRevoked: 0, invitationsRevoked: 0 };
       return { user, ...revoked };
-    });
+    }));
   }
 
   deactivate(actorId: string, targetId: string) {
-    return this.run(actorId, targetId, async ({ tx, capabilities, target, pending }) => {
+    return this.refusals('désactivation', actorId, targetId, () => this.run(actorId, targetId, async ({ tx, capabilities, target, pending }) => {
       if (!target.active) throw new ConflictException('Ce compte est déjà désactivé.');
       // Only the flag changes: dossiers, documents, finance, events and history are preserved.
       const user = await tx.user.update({ where: { id: target.id }, data: { active: false }, select: PUBLIC_USER_SELECT });
@@ -85,16 +99,16 @@ export class UserAdministrationService {
       await this.challenges.revokeAllForUser(target.id, 'ACCOUNT_INACTIVE', tx);
       await this.sessions.revokeAllForUser(target.id, 'ACCOUNT_DEACTIVATED', tx);
       return { user, ...revoked };
-    });
+    }));
   }
 
   reactivate(actorId: string, targetId: string) {
-    return this.run(actorId, targetId, async ({ tx, capabilities, target }) => {
+    return this.refusals('réactivation', actorId, targetId, () => this.run(actorId, targetId, async ({ tx, capabilities, target }) => {
       if (target.active) throw new ConflictException('Ce compte est déjà actif.');
       // No delegation or invitation is restored: a new explicit grant would be required.
       const user = await tx.user.update({ where: { id: target.id }, data: { active: true }, select: PUBLIC_USER_SELECT });
       await this.event(tx, 'USER_REACTIVATED', actorId, target.id, capabilities.authorityVersion);
       return { user, delegationsRevoked: 0, invitationsRevoked: 0 };
-    });
+    }));
   }
 }

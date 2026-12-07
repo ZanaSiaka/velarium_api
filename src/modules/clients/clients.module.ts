@@ -1,4 +1,4 @@
-import { FinancePermissionService } from '../finance/finance-permission.service';
+import { AuthorizationModule } from '../../common/authorization/authorization.module';
 import { FinancialDataGuard } from '../../common/guards/financial-data.guard';
 import { ClientImportController } from './import/client-import.controller';
 import { ClientImportService } from './import/client-import.service';
@@ -10,8 +10,8 @@ import { ClientsService } from './clients.service';
 import { ClientsController } from './clients.controller';
 
 @Module({
-  imports: [PrismaModule, ActivityLogModule],
+  imports: [PrismaModule, ActivityLogModule, AuthorizationModule],
   controllers: [ClientsController, ClientImportController],
-  providers: [FinancialDataGuard, FinancePermissionService,ClientsService, ClientImportService],
+  providers: [FinancialDataGuard, ClientsService, ClientImportService],
 })
 export class ClientsModule {}

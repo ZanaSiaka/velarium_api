@@ -1,11 +1,11 @@
-﻿import { BadRequestException } from '@nestjs/common';
+﻿import { beforeEach, describe, expect, it, jest } from '../../../test/helpers/spec';
+import { specAuthorization } from '../../../test/helpers/spec-authorization';
+import { BadRequestException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { ClientsService } from './clients.service';
 import { UpdateClientDto } from './dto/update-client.dto';
 
-jest.mock('../../prisma/prisma.service', () => ({ PrismaService: class {} }));
-jest.mock('../../../generated/prisma/client', () => jest.requireActual('../../../generated/prisma/enums'));
 
 describe('ClientsService partial updates', () => {
   let service: ClientsService;
@@ -20,29 +20,30 @@ describe('ClientsService partial updates', () => {
       }
       return { ...stored };
     });
-    service = new ClientsService({ client: { update } } as any, { log: jest.fn() } as any);
+    const db = { client: { update, findFirst: jest.fn(async () => ({ id: 'client' })), findUniqueOrThrow: jest.fn(async () => stored) }, user: { findUnique: jest.fn(async () => ({ id: 'user', role: 'AVOCAT', active: true })) } };
+    service = new ClientsService(db as any, { log: jest.fn() } as any, specAuthorization(db, 'user'));
     jest.spyOn(service, 'findOne').mockResolvedValue(stored as any);
   });
 
   it('preserves omitted contact details and notes', async () => {
     const before = { ...stored };
-    await service.update('client', { nom: 'Nouveau nom' });
+    await service.update('client', { nom: 'Nouveau nom' }, 'user');
     expect(stored).toEqual({ ...before, nom: 'Nouveau nom' });
   });
 
   it.each(['email', 'telephone', 'adresse', 'notes'])('accepts explicit null for %s and preserves other values', async (field) => {
     const before = { ...stored };
-    await service.update('client', { [field]: null });
+    await service.update('client', { [field]: null }, 'user');
     expect(stored).toEqual({ ...before, [field]: null });
   });
 
   it('keeps explicit empty strings compatible with clearing nullable fields', async () => {
-    await service.update('client', { email: null, telephone: '', adresse: '', notes: '' });
+    await service.update('client', { email: null, telephone: '', adresse: '', notes: '' }, 'user');
     expect(stored).toMatchObject({ email: null, telephone: null, adresse: null, notes: null });
   });
 
   it.each([{ nom: null }, { type: null }, { nom: 123 }, { nom: '   ' }, { telephone: 123 }, { notes: [] }, { email: 'invalid' }])('rejects invalid values before writing: %p', async (dto) => {
-    await expect(service.update('client', dto as any)).rejects.toThrow(BadRequestException);
+    await expect(service.update('client', dto as any, 'user')).rejects.toThrow(BadRequestException);
     expect(update).not.toHaveBeenCalled();
   });
 

@@ -19,6 +19,7 @@ import { InvitationAuthorizationService } from '../src/modules/auth/invitations/
 import { S3Service } from '../src/common/s3/s3.service';
 import { UserContractsService, assertRealPdf, cleanContractTitle, displayFilename, CONTRACT_MAX_BYTES } from '../src/modules/users/user-contracts.service';
 
+import { authzFor } from './helpers/authz';
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
 const authorization = new InvitationAuthorizationService(prisma);
@@ -31,7 +32,7 @@ const fakeS3 = {
   async getUserContractReadUrl(key: string, filename: string, preview: boolean) { signed.push({ key, filename, preview }); return `https://signed.test/${key}?preview=${preview}&expires=300`; },
   async discardUncommittedUserContract(key: string) { objects.delete(key); },
 };
-const contracts = new UserContractsService(prisma, fakeS3 as unknown as S3Service, activityLog, authorization);
+const contracts = new UserContractsService(prisma, fakeS3 as unknown as S3Service, activityLog, authzFor(prisma));
 
 /** A minimal but structurally real PDF. */
 const pdf = (marker: string = randomUUID(), pad = 0) => Buffer.from(`%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Marker (${marker}) >>\nendobj\n${'0'.repeat(pad)}\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n`, 'latin1');
@@ -134,17 +135,22 @@ test('PG — permissions : seul le responsable principal (vérifié en base) ; a
   const [mine] = await contracts.list(u.principal, u.member);
   const before = await counts();
   for (const [label, actor] of [['autre avocat', u.other], ['comptable', u.comptable], ['collaborateur', u.member], ['anonyme', undefined]] as const) {
-    assert.equal(await code(contracts.list(actor, u.member)), label === 'anonyme' ? 401 : 403, `${label} liste`);
+    // PERM-03.4: the person concerned reads his OWN contracts (read-only); everyone else is refused.
+    const self = label === 'collaborateur';
+    assert.equal(await code(contracts.list(actor, u.member)), label === 'anonyme' ? 401 : self ? 'ok' : 403, `${label} liste`);
     assert.equal(await code(contracts.upload(actor, u.member, { intitule: 'Contrat X' }, file(pdf()))), label === 'anonyme' ? 401 : 403, `${label} import`);
-    assert.equal(await code(contracts.access(actor, u.member, mine.id, 'view')), label === 'anonyme' ? 401 : 403, `${label} accès`);
+    assert.equal(await code(contracts.access(actor, u.member, mine.id, 'view')), label === 'anonyme' ? 401 : self ? 'ok' : 403, `${label} accès`);
     assert.equal(await code(contracts.list(actor, 'utilisateur-inconnu')), label === 'anonyme' ? 401 : 403, `${label} : aucune révélation sur l’existence de la cible`);
   }
-  assert.deepEqual(await counts(), before);
-  // First filter on the routes + no mutation / deletion route exists.
+  const after = await counts();
+  // Refusals are now journalled (ACCES_REFUSE, no confidential data): the journal grows, nothing else moves.
+  assert.ok(after[2] > before[2], 'les refus sont journalisés');
+  assert.deepEqual(after.filter((_, i) => i !== 2), before.filter((_, i) => i !== 2));
+  // PERM-03.4: no @Roles on these routes (the service decides on every call); no mutation / deletion route exists.
   const controller = readFileSync('src/modules/users/user-contracts.controller.ts', 'utf8');
-  assert.equal((controller.match(/@Roles\(Role\.AVOCAT\)/g) ?? []).length, 4); // DEPLOY-02 : liste, envoi, confirmation, accès
+  assert.equal((controller.match(/@Roles\(/g) ?? []).length, 0);
   assert.ok(!/@(Delete|Patch|Put)\(/.test(controller), 'ni suppression ni modification');
-  assert.equal((controller.match(/@(Get|Post)\(/g) ?? []).length, 4);
+  assert.equal((controller.match(/@(Get|Post)\(/g) ?? []).length, 6); // + consultation personnelle (me/contrats, me/contrats/:id/acces)
 });
 
 test('PG — isolation des documents ordinaires : espace réservé, circuits génériques refusés, clés invalides refusées, ajout seulement en base', async () => {
@@ -175,12 +181,12 @@ test('PG — anciens contrats préservés ; échec d’enregistrement : l’obje
   await contracts.upload(u.principal, u.comptable, { intitule: 'Nouveau contrat' }, file(pdf('n')));
   assert.equal(await snapshot(), legacyBefore, 'anciens contrats et pièces inchangés');
   // Journal failure → the whole registration rolls back and the uploaded object is removed.
-  const failing = new UserContractsService(prisma, fakeS3 as unknown as S3Service, { log: async () => { throw new Error('journal indisponible'); } } as unknown as ActivityLogService, authorization);
+  const failing = new UserContractsService(prisma, fakeS3 as unknown as S3Service, { log: async () => { throw new Error('journal indisponible'); } } as unknown as ActivityLogService, authzFor(prisma));
   const before = await counts();
   await assert.rejects(failing.upload(u.principal, u.member, { intitule: 'Échec' }, file(pdf('x'))), /journal indisponible/);
   assert.deepEqual(await counts(), before, 'ni ligne, ni objet orphelin');
   // Storage outage → controlled 503, nothing recorded.
-  const down = new UserContractsService(prisma, { ...fakeS3, putUserContract: async () => { throw new Error('r2 down'); } } as unknown as S3Service, activityLog, authorization);
+  const down = new UserContractsService(prisma, { ...fakeS3, putUserContract: async () => { throw new Error('r2 down'); } } as unknown as S3Service, activityLog, authzFor(prisma));
   assert.equal(await code(down.upload(u.principal, u.member, { intitule: 'Indisponible' }, file(pdf('y')))), 503);
   assert.deepEqual(await counts(), before);
   assert.equal(await code(contracts.upload(u.principal, 'inconnu', { intitule: 'Contrat X' }, file(pdf()))), 404);
@@ -206,8 +212,7 @@ test('PG — imports concurrents du même fichier : un seul enregistrement, aucu
   assert.equal(ownObjects().length, 6);
   // A purge failure after a registration failure is logged (manual purge); the original error is preserved.
   const warnings: string[] = [];
-  const failing = new UserContractsService(prisma, { ...fakeS3, discardUncommittedUserContract: async () => { throw new Error('r2 down'); } } as unknown as S3Service,
-    { log: async () => { throw new Error('journal indisponible'); } } as unknown as ActivityLogService, authorization);
+  const failing = new UserContractsService(prisma, { ...fakeS3, discardUncommittedUserContract: async () => { throw new Error('r2 down'); } } as unknown as S3Service, { log: async () => { throw new Error('journal indisponible'); } } as unknown as ActivityLogService, authzFor(prisma));
   (failing as any).logger = { warn: (message: string) => warnings.push(message) };
   await assert.rejects(failing.upload(u.principal, target.id, { intitule: 'Purge en échec' }, file(pdf('purge'))), /journal indisponible/);
   assert.equal(warnings.length, 1);
@@ -218,14 +223,19 @@ test('PG — imports concurrents du même fichier : un seul enregistrement, aucu
 test('PG — isolation sur tous les circuits existants : pièces administratives, justificatifs financiers et sanctions ne peuvent ni lire, ni signer, ni supprimer un contrat', async () => {
   const { UserPiecesService } = await import('../src/modules/users/user-pieces.service');
   const s3 = new S3Service();
-  const pieces = new UserPiecesService(prisma, s3);
+  const { AuthorizationService } = await import('../src/common/authorization/authorization.service');
+  const pieces = new UserPiecesService(prisma, s3, activityLog, new AuthorizationService(prisma, authorization));
   const victim = await user('JURISTE', 'isolation');
   const key = `user-contracts/v1/${victim.id}/${randomUUID()}.pdf`;
   // A piece whose stored URL points at a contract key: the legacy circuit refuses to sign or delete it.
   const piece = await prisma.pieceUtilisateur.create({ data: { userId: victim.id, type: 'CONTRAT' as any, nom: 'Piège', url: key } });
-  await assert.rejects(pieces.getDownloadUrl(victim.id, piece.id), ForbiddenException);
-  await assert.rejects(pieces.remove(victim.id, piece.id), ForbiddenException);
-  assert.equal(await prisma.pieceUtilisateur.count({ where: { id: piece.id } }), 1, 'une suppression refusée ne supprime rien');
+  await assert.rejects(pieces.getDownloadUrl(u.principal, victim.id, piece.id), ForbiddenException);
+  // PERM-03.1 — removing such a record deletes the RECORD only; the contract object is never touched.
+  const deletedObjects: string[] = [];
+  (s3 as any).deleteObject = async (objectKey: string) => { deletedObjects.push(objectKey); };
+  await pieces.remove(u.principal, victim.id, piece.id);
+  assert.equal(await prisma.pieceUtilisateur.count({ where: { id: piece.id } }), 0);
+  assert.deepEqual(deletedObjects, [], 'aucun objet de stockage supprimé pour une référence non conforme');
   // Finance attachments only delete under finance/mouvements/.
   await assert.rejects(s3.deleteFinanceObject(key), ForbiddenException);
   // Sanctions storage has its own namespace regex and its own opt-in bucket.

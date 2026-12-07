@@ -47,6 +47,8 @@ import {
   readMovementRelations,
 } from '../src/common/finance/dashboard-read';
 
+import { authzFor, roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 // Instrumented pool. BOTH query forms are counted: the promise form (transactions) and the callback form
 // used by Pool.query for every statement outside a transaction. Overlap = a statement sent while the same
 // client is still executing one (refused by pg@9). `texts` keeps the statements for permission checks.
@@ -112,25 +114,12 @@ function instrumentedPool() {
 const prisma = new PrismaClient({ adapter: new PrismaPg(instrumentedPool()) });
 const activityLog = new ActivityLogService(prisma);
 const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(
-  prisma,
-  financePermissions,
-  new InvitationAuthorizationService(prisma),
-);
-const cancellations = new FinanceCancellationService(
-  prisma,
-  activityLog,
-  cancellationPermissions,
-  financePermissions,
-);
-const finance = new FinanceService(prisma, activityLog, financePermissions);
-const factures = new FacturesService(prisma, activityLog);
-const provisions = new ProvisionsService(
-  prisma,
-  financePermissions,
-  cancellationPermissions,
-);
-const dashboard = new DashboardService(prisma, financePermissions);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const finance = new FinanceService(prisma, activityLog, authzFor(prisma));
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, cancellationPermissions, authzFor(prisma));
+const dashboard = new DashboardService(prisma, authzFor(prisma));
 
 const ROLES: Role[] = [
   'COMPTABLE',
@@ -164,6 +153,7 @@ async function measure<T>(work: () => Promise<T>) {
   };
 }
 
+const ACTOR_STATEMENTS = 3;
 const manual = (type: 'ENTREE' | 'SORTIE', montant: number, caisseId: string) =>
   finance.createManualMouvement(
     {
@@ -465,7 +455,7 @@ after(async () => {
 
 test('Oracle indépendant : soldes, entrées/sorties (contre-passations), impayés, derniers paiements et derniers mouvements', async () => {
   for (let n = 0; n < 3; n++) await unit();
-  const board: any = json(await finance.getDashboard('COMPTABLE'));
+  const board: any = json(await finance.getDashboard('COMPTABLE', await acctId()));
   const balances =
     await prisma.$queryRawUnsafe<
       { id: string; devise: string; solde: string }[]
@@ -539,7 +529,7 @@ test('Oracle indépendant : soldes, entrées/sorties (contre-passations), impay�
     'une contre-passation figure parmi les derniers mouvements',
   );
 
-  const summary: any = json(await dashboard.getSummary('COMPTABLE', ...YEAR));
+  const summary: any = json(await dashboard.getSummary(await acctId(), ...YEAR));
   const flows = await one<{ entrees: string; sorties: string }>(
     flowSql(true),
     ...range(...YEAR),
@@ -629,7 +619,7 @@ test('Second oracle : ancien arbre BILLING_INVOICE_INCLUDE — solde de chaque f
   );
   assert.deepEqual([...states].sort(), ['ambigu', 'due', 'soldee']);
   // Ambiguous history makes the global unpaid amount unavailable (rule unchanged), never a wrong number.
-  const summary: any = await dashboard.getSummary('COMPTABLE', ...YEAR);
+  const summary: any = await dashboard.getSummary(await acctId(), ...YEAR);
   assert.equal(summary.impayes, null);
   assert.ok(
     summary.avertissementsFinanciers.some((text: string) =>
@@ -646,14 +636,15 @@ test('Second oracle : ancien arbre BILLING_INVOICE_INCLUDE — solde de chaque f
     where: { id: { in: [legacyPaid, legacyProvision] } },
     data: { statut: 'BROUILLON' },
   });
-  const cleaned: any = await dashboard.getSummary('COMPTABLE', ...YEAR);
+  const cleaned: any = await dashboard.getSummary(await acctId(), ...YEAR);
   assert.notEqual(cleaned.impayes, null);
 });
 
 test('Requêtes : getDashboard ≤ 8 (toutes dans la transaction RR, 0 concurrente), getSummary ≤ 15 (0 concurrente), stables avec le volume', async () => {
+  const accountant = await acctId();
   const runs = async () => ({
-    board: await measure(() => finance.getDashboard('COMPTABLE')),
-    summary: await measure(() => dashboard.getSummary('COMPTABLE', ...YEAR)),
+    board: await measure(async () => finance.getDashboard('COMPTABLE', accountant)),
+    summary: await measure(async () => dashboard.getSummary(accountant, ...YEAR)),
   });
   const small = await runs();
   for (let n = 0; n < 4; n++) await unit();
@@ -662,15 +653,13 @@ test('Requêtes : getDashboard ≤ 8 (toutes dans la transaction RR, 0 concurren
     ['petit', small],
     ['grand', large],
   ] as const) {
-    assert.equal(run.board.total, 6, `${label} getDashboard`);
-    assert.equal(
-      run.board.inTx,
-      run.board.total,
-      `${label} getDashboard dans la transaction`,
-    );
+    // PERM-03.4: the actor (account + principal authority) is read from the database BEFORE the snapshot: 3 statements outside it;
+    // the 6 financial statements stay all inside the single RepeatableRead transaction.
+    assert.equal(run.board.total, 6 + ACTOR_STATEMENTS, `${label} getDashboard`);
+    assert.equal(run.board.inTx, 6, `${label} getDashboard dans la transaction`);
     assert.equal(run.board.overlaps, 0, `${label} getDashboard concurrentes`);
     assert.ok(
-      run.summary.total <= 15,
+      run.summary.total <= 15 + ACTOR_STATEMENTS, // PERM-03.4: + actor statements
       `${label} getSummary ${run.summary.total}`,
     );
     assert.equal(run.summary.overlaps, 0, `${label} getSummary concurrentes`);
@@ -698,8 +687,9 @@ test('Permissions : refus sans aucune requête financière ; profil non financie
     const allowed =
       financePermissions.canViewFinance(role) &&
       financePermissions.canViewCaisses(role);
-    const board = await measure(() =>
-      finance.getDashboard(role).then(
+    const roleUser = await roleUserId(prisma, role);
+    const board = await measure(async () =>
+      finance.getDashboard(role, roleUser).then(
         (value) => ({ ok: true as const, value }),
         (error) => ({ ok: false as const, error }),
       ),
@@ -708,9 +698,10 @@ test('Permissions : refus sans aucune requête financière ; profil non financie
     else {
       assert.equal(board.result.ok, false, role);
       assert.equal((board.result as any).error.getStatus(), 403, role);
-      assert.equal(board.total, 0, `${role} : aucune requête`);
+      assert.ok(board.total <= ACTOR_STATEMENTS, `${role} : aucune requête financière (seulement la lecture de l’acteur : ${board.total})`);
+      assert.equal(board.inTx, 0, `${role} : aucune requête dans une transaction financière`);
     }
-    const summary = await measure(() => dashboard.getSummary(role, ...YEAR));
+    const summary = await measure(async () => dashboard.getSummary(roleUser, ...YEAR));
     const value: any = summary.result;
     if (!financePermissions.canViewFinance(role)) {
       assert.deepEqual(
@@ -780,11 +771,11 @@ test('Écritures concurrentes : chaque tableau de bord reste cohérent (instanta
     new Promise((resolve) => setTimeout(resolve, ms));
   const reads = Array.from({ length: 10 }, async (_, index) => {
     await pause(index * 25);
-    return finance.getDashboard('COMPTABLE');
+    return finance.getDashboard('COMPTABLE', await acctId());
   });
   const summaries = Array.from({ length: 4 }, async (_, index) => {
     await pause(index * 60);
-    return dashboard.getSummary('COMPTABLE', ...YEAR);
+    return dashboard.getSummary(await acctId(), ...YEAR);
   });
   const [results] = await Promise.all([
     Promise.all(reads),
@@ -824,7 +815,7 @@ test('Écritures concurrentes : chaque tableau de bord reste cohérent (instanta
     for (const row of board.derniersMouvements)
       assert.ok(row.caisse?.id && row.user?.id, 'relations présentes');
   }
-  const final: any = await finance.getDashboard('COMPTABLE');
+  const final: any = await finance.getDashboard('COMPTABLE', await acctId());
   const all = await one<{ entrees: string; sorties: string }>(flowSql(false));
   assert.equal(final.totalEntreesExact, money(all.entrees));
   assert.equal(final.totalSortiesExact, money(all.sorties));
@@ -832,8 +823,8 @@ test('Écritures concurrentes : chaque tableau de bord reste cohérent (instanta
 
 test('Double comptage : transfert, imputation, retrait, frais d’ouverture et règlement ne créent ni entrée ni sortie fictive', async () => {
   const read = async () => {
-    const board: any = await finance.getDashboard('COMPTABLE');
-    const summary: any = await dashboard.getSummary('COMPTABLE', ...YEAR);
+    const board: any = await finance.getDashboard('COMPTABLE', await acctId());
+    const summary: any = await dashboard.getSummary(await acctId(), ...YEAR);
     return {
       e: board.totalEntreesExact,
       s: board.totalSortiesExact,

@@ -30,7 +30,6 @@ import {
   CANCELLATION_PERMISSION_MESSAGES,
   FinanceCancellationPermissionService,
 } from './finance-cancellation-permission.service';
-import { FinancePermissionService } from './finance-permission.service';
 import { isReservedFinanceCategory } from './finance-categories';
 import {
   lockBillingRows,
@@ -968,23 +967,15 @@ export class FinanceCancellationService {
     private readonly prisma: PrismaService,
     private readonly activityLog: ActivityLogService,
     private readonly permissions: FinanceCancellationPermissionService,
-    private readonly finance: FinancePermissionService,
   ) {}
 
   private async requireViewer(
     actorId: string,
     db: Prisma.TransactionClient | PrismaService,
   ) {
-    const actor = await db.user.findUnique({
-      where: { id: actorId },
-      select: { active: true, role: true },
-    });
-    if (!actor?.active)
-      throw new ForbiddenException(CANCELLATION_PERMISSION_MESSAGES.INACTIF);
-    this.finance.require(
-      this.finance.canViewMouvements(actor.role),
-      'Consultation des mouvements financiers non autorisée.',
-    );
+    // PERM-03.3 — previews and the journal of cancellations belong to those who may cancel: principal and accountant. An
+    // ordinary lawyer (assigned or responsible) gets 403 and no data.
+    await this.permissions.require(actorId, db);
   }
 
   /**

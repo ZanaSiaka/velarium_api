@@ -8,11 +8,11 @@ import { join } from 'node:path';
 import { BadRequestException } from '@nestjs/common';
 import { Prisma } from '../generated/prisma/client';
 import { FinanceService } from '../src/modules/finance/finance.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { RESERVED_FINANCE_CATEGORIES, RESERVED_FINANCE_CATEGORY_MESSAGE } from '../src/modules/finance/finance-categories';
 import { ProvisionsService } from '../src/modules/provisions/provisions.service';
 import { FacturesService } from '../src/modules/factures/factures.service';
 import { INVOICE_TREE_SQL, PROVISION_RESULT_SQL } from '../src/common/finance/billing-tree-read';
+import { authzFor } from './helpers/authz';
 
 const D = (value: string | number) => new Prisma.Decimal(value);
 const NOW = new Date('2026-11-22T10:00:00Z');
@@ -20,6 +20,13 @@ const NOW = new Date('2026-11-22T10:00:00Z');
 type Call = { model: string; method: string; args: unknown };
 
 /** In-memory transaction client: records every call; answers with the configured handlers. */
+/** PERM-03.4 — the actor is read from the database: fixed accounts, no invitation authority (nobody is principal). */
+const FAKE_USERS: Record<string, any> = { u1: { id: 'u1', role: 'COMPTABLE', active: true }, u2: { id: 'u2', role: 'COMPTABLE', active: true }, ujur: { id: 'ujur', role: 'JURISTE', active: true } };
+const AUTHORIZATION_DEFAULTS: Record<string, (args: any) => unknown> = {
+  'user.findUnique': ({ where }) => FAKE_USERS[where.id] ?? null,
+  'invitationAuthority.findUnique': () => null,
+  'dossier.findUnique': () => ({ id: 'dos-1', avocatResponsableId: 'u1', collaborateurs: [] }),
+};
 function fakePrisma(handlers: Record<string, (args: any) => unknown>) {
   const calls: Call[] = [];
   const tx: any = new Proxy({}, {
@@ -39,15 +46,17 @@ function fakePrisma(handlers: Record<string, (args: any) => unknown>) {
         get(_t, method: string) {
           return (args: unknown) => {
             calls.push({ model, method, args });
-            const handler = handlers[`${model}.${method}`];
+            const handler = handlers[`${model}.${method}`] ?? AUTHORIZATION_DEFAULTS[`${model}.${method}`];
             if (!handler) throw new Error(`Unexpected database call ${model}.${method}`);
-            return Promise.resolve(handler(args));
+            const result: any = handler(args);
+            // PERM-03.4: the dossier assignment facts the central authorization reads (no assignment fixture needed here).
+            return Promise.resolve(model === 'dossier' && method === 'findUnique' && result && !('collaborateurs' in result) ? { ...result, avocatResponsableId: 'u1', collaborateurs: [] } : result);
           };
         },
       });
     },
   });
-  const prisma: any = { $transaction: (work: (client: unknown) => unknown) => work(tx) };
+  const prisma: any = { $transaction: (work: (client: unknown) => unknown) => work(tx), user: tx.user, invitationAuthority: tx.invitationAuthority, dossier: tx.dossier };
   return { prisma, tx, calls };
 }
 
@@ -70,7 +79,7 @@ function financeHarness() {
       created.push(row); return row; },
   });
   const activityLog: any = { log: (entry: unknown) => { logs.push(entry); return Promise.resolve(); } };
-  const service = new FinanceService(prisma, activityLog, new FinancePermissionService());
+  const service = new FinanceService(prisma, activityLog, authzFor(prisma));
   return { service, calls, created, logs };
 }
 
@@ -83,7 +92,8 @@ for (const categorie of RESERVED_FINANCE_CATEGORIES) {
       const { service, calls, created, logs } = financeHarness();
       await assert.rejects(service.createMouvement(manual({ type, categorie, ...(type === 'TRANSFERT' ? { caisseDestinationId: 'acc-b' } : {}) }), 'u1', 'COMPTABLE' as any),
         (error: unknown) => error instanceof BadRequestException && error.getStatus() === 400 && error.message === RESERVED_FINANCE_CATEGORY_MESSAGE);
-      assert.equal(calls.length, 0);
+      // PERM-03.4: the permission is decided first (account + principal authority read); no business read, no write.
+      assert.equal(calls.filter(call => !['user', 'invitationAuthority'].includes(call.model)).length, 0);
       assert.equal(created.length, 0);
       assert.equal(logs.length, 0);
     });
@@ -92,8 +102,8 @@ for (const categorie of RESERVED_FINANCE_CATEGORIES) {
 
 test('La permission reste vérifiée avant la catégorie (rôle non Finance → 403)', async () => {
   const { service, calls } = financeHarness();
-  await assert.rejects(service.createMouvement(manual({ categorie: 'PROVISION' }), 'u1', 'JURISTE' as any), (error: any) => error.getStatus() === 403);
-  assert.equal(calls.length, 0);
+  await assert.rejects(service.createMouvement(manual({ categorie: 'PROVISION' }), 'ujur', 'JURISTE' as any), (error: any) => error.getStatus() === 403);
+  assert.equal(calls.filter(call => !['user', 'invitationAuthority'].includes(call.model)).length, 0, 'aucune écriture ni lecture métier');
 });
 
 test('Entrée manuelle légitime (DEPOT) : enregistrée et journalisée', async () => {
@@ -140,7 +150,7 @@ test('Provision depuis Honoraires : toujours enregistrée avec la catégorie PRO
       mouvementFinance: { id: 'mvt-p', montant: D('250.00'), type: 'ENTREE', source: 'PROVISION', dossierId: 'dos-1', caisse: { devise: 'XOF' },
         paiement: null, provision: { id: 'prov-1' }, fraisOuvertureDossier: null, recuEncaissement: { montant: D('250.00') } } }),
   });
-  const result: any = await new ProvisionsService(prisma, new FinancePermissionService(), {} as any).create({ dossierId: 'dos-1', montant: 250, caisseId: 'acc-a', moyenPaiement: 'VIREMENT' } as any, 'u1', '7b2e4c6a-8d0f-4a1b-9c3d-5e7f9a1b3c5d');
+  const result: any = await new ProvisionsService(prisma, {} as any, authzFor(prisma)).create({ dossierId: 'dos-1', montant: 250, caisseId: 'acc-a', moyenPaiement: 'VIREMENT' } as any, 'u1', '7b2e4c6a-8d0f-4a1b-9c3d-5e7f9a1b3c5d');
   assert.equal(written.movement.categorie, 'PROVISION');
   assert.equal(written.movement.source, 'PROVISION');
   assert.ok(written.provision && written.receipt);
@@ -167,7 +177,7 @@ test('Paiement de facture : toujours enregistré avec la catégorie PAIEMENT_FAC
     'recuEncaissement.findMany': () => [],
     'recuEncaissement.create': ({ data }) => (written.receipt = { id: 'rec-1', ...data }),
   });
-  await new FacturesService(prisma, { log: (entry: unknown) => { logs.push(entry); return Promise.resolve(); } } as any)
+  await new FacturesService(prisma, { log: (entry: unknown) => { logs.push(entry); return Promise.resolve(); } } as any, authzFor(prisma))
     .addPaiement('fac-1', { montant: 500, caisseId: 'acc-a', moyenPaiement: 'VIREMENT' } as any, 'u1', '7b2e4c6a-8d0f-4a1b-9c3d-5e7f9a1b3c5d');
   assert.equal(written.movement.categorie, 'PAIEMENT_FACTURE');
   assert.equal(written.movement.source, 'PAIEMENT_FACTURE');

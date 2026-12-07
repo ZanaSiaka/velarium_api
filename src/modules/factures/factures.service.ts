@@ -1,11 +1,10 @@
-import { BadRequestException, ForbiddenException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { FactureStatut, MoyenOperationCompte, Prisma, TypeLigneFacture } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { CABINET_INFO } from '../../config/cabinet.config';
 import { invoiceFilename, renderInvoicePdf, type InvoicePdfInput } from './facture-pdf';
 import { CorrectionTauxAffichageDto, CreateFactureDto } from './dto/create-facture.dto';
-import { FinanceCancellationPermissionService } from '../finance/finance-cancellation-permission.service';
 import { DisplaySetting, displayEquivalent, displaySetting, sameDisplay } from './facture-display-currency';
 import { CreatePaiementDto } from './dto/create-paiement.dto';
 import { financeReadTransaction, lockTreasuryAccounts, treasuryTransaction } from '../../common/finance/treasury';
@@ -14,34 +13,51 @@ import { readInvoiceTree, readInvoiceTrees } from '../../common/finance/billing-
 import { allocateBillingNumber, billingAmount, lockBillingRows, openingFeeSettlement, openingFeeSettlementLog, readInvoiceBalance, resolveInvoiceStatus, serializeBillingInvoice } from '../../common/finance/billing';
 import { assertPaymentMethodAllowed } from '../../common/finance/payment-methods';
 import { receiptDisplayFromInvoice } from '../../common/finance/receipt-display';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { PERMISSIONS, Permission } from '../../common/authorization/permissions';
 import { assertSameRequest, idempotentId, normalizedText, requireIdempotencyKey, sameMoney, sameOptionalDate } from '../../common/finance/idempotency';
 
 @Injectable()
 export class FacturesService {
-  /**
-   * DEV-04.4 — the display-rate correction right is the financial cancellation right (COMPTABLE or AUTH-02
-   * principal responsible). Optional so that existing direct constructions keep working: when absent, every
-   * correction is refused (403) — never silently allowed.
-   */
+  /** PERM-03.4 — central authorization is MANDATORY (fail-closed): no optional injection, no role-based fallback. */
   constructor(private readonly prisma: PrismaService, private readonly activityLog: ActivityLogService,
-    @Optional() private readonly correctionPermissions?: FinanceCancellationPermissionService) {}
+    private readonly authorization: AuthorizationService) {}
+
+  /**
+   * PERM-03.3 — the actor (from the database) and the invoice right on the dossier. Invoices of a dossier the lawyer is not
+   * assigned to are never revealed (404 "Facture introuvable").
+   */
+  private async authorizeInvoice(db: Prisma.TransactionClient | PrismaService, userId: string | undefined, permission: Permission, dossierId: string | null | undefined, hideAsInvoice = true) {
+    const actor = await this.authorization.actor(userId, db);
+    try { await this.authorization.assertFinanceOnDossier(actor, permission, dossierId, db); }
+    catch (error) { if (hideAsInvoice && error instanceof NotFoundException) throw new NotFoundException('Facture introuvable.'); throw error; }
+  }
 
   // FINANCE F04.7.2c — the same BILLING_INVOICE_INCLUDE trees, read in ONE statement (billing-tree-read.ts)
   // instead of one Prisma statement per relation level; serialisation and rules unchanged.
-  async findAll(dossierId?: string) {
-    const rows = await readInvoiceTrees(this.prisma, dossierId);
+  async findAll(dossierId?: string, userId?: string) {
+    let rows = await readInvoiceTrees(this.prisma, dossierId);
+    // PERM-03.3 — principal / accountant: every invoice; ordinary lawyer: the invoices of his assigned dossiers only.
+    const actor = await this.authorization.actor(userId);
+    if (!this.authorization.holds(actor, PERMISSIONS.INVOICE_READ)) throw new ForbiddenException('Action non autorisée.');
+    const allowed = await this.authorization.financeDossierIds(actor, PERMISSIONS.INVOICE_READ);
+    if (allowed) { const set = new Set(allowed); rows = rows.filter(row => !!row.dossierId && set.has(row.dossierId)); }
     return rows.map(serializeBillingInvoice);
   }
 
-  async findOne(id: string) {
+  async findOne(id: string, userId?: string) {
     // FINANCE F04.7.2d — the invoice tree (active imputations included) and the history of the withdrawn
     // imputations come from ONE RepeatableRead snapshot, read sequentially on its transaction client.
-    return financeReadTransaction(this.prisma, tx => this.readDetailed(tx, id));
+    return financeReadTransaction(this.prisma, async tx => {
+      const detail = await this.readDetailed(tx, id);
+      await this.authorizeInvoice(tx, userId, PERMISSIONS.INVOICE_READ, detail.dossierId);
+      return detail;
+    });
   }
 
   /** DEV-07 — the PDF is built from the recorded invoice (same read as the sheet); one document for download and print. */
-  async generatePdf(id: string): Promise<{ buffer: Buffer; filename: string }> {
-    const invoice = await this.findOne(id);
+  async generatePdf(id: string, userId?: string): Promise<{ buffer: Buffer; filename: string }> {
+    const invoice = await this.findOne(id, userId);
     const buffer = await renderInvoicePdf(invoice as unknown as InvoicePdfInput);
     return { buffer, filename: invoiceFilename(invoice.numero) };
   }
@@ -86,9 +102,10 @@ export class FacturesService {
     return { dossier, fee, includeFee, due, lines, ht, tax, ttc };
   }
 
-  async preview(dto: CreateFactureDto) {
+  async preview(dto: CreateFactureDto, userId?: string) {
     const display = displaySetting(dto.deviseAffichage, dto.tauxAffichage);
     return this.prisma.$transaction(async tx => {
+      await this.authorizeInvoice(tx, userId, PERMISSIONS.INVOICE_CREATE, dto.dossierId, false);
       const result = await this.calculate(tx, dto);
       return { affichage: display && { indicatif: true, devise: display.devise, taux: display.taux.toFixed(6), montantTTCEquivalent: displayEquivalent(result.ttc, display.taux) },
         montantHT: result.ht.toFixed(2), montantTVA: result.tax.toFixed(2), montantTTC: result.ttc.toFixed(2), tauxTVA: String(CABINET_INFO.tauxTVA),
@@ -105,6 +122,8 @@ export class FacturesService {
     const id = idempotentId('invoice', requireIdempotencyKey(rawKey));
     const display = displaySetting(dto.deviseAffichage, dto.tauxAffichage);
     return treasuryTransaction(this.prisma, async tx => {
+      // PERM-03.3 — decided inside the transaction, before the replay: principal, accountant, or the RESPONSIBLE lawyer of the dossier.
+      await this.authorizeInvoice(tx, userId, PERMISSIONS.INVOICE_CREATE, dto.dossierId, false);
       const existing = await tx.facture.findUnique({ where: { id }, include: { lignes: true } });
       if (existing) {
         const author = await tx.activityLog.findFirst({ where: { entityType: 'Facture', entityId: id, action: 'FACTURE_CREEE' }, select: { userId: true, metadata: true } });
@@ -152,6 +171,10 @@ export class FacturesService {
     const date = dto.datePaiement ? new Date(dto.datePaiement) : new Date();
     if (!Number.isFinite(date.getTime()) || !dto.moyenPaiement || dto.moyenPaiement === 'CARTE' || dto.moyenPaiement === 'MOBILE_MONEY') throw new BadRequestException('Date ou moyen de paiement invalide.');
     return treasuryTransaction(this.prisma, async tx => {
+      // PERM-03.3 — payment on an invoice: principal, accountant, or a lawyer ASSIGNED to the invoice's dossier (inside the transaction).
+      const target = await tx.facture.findUnique({ where: { id }, select: { dossierId: true } });
+      if (!target) throw new NotFoundException('Facture introuvable.');
+      await this.authorizeInvoice(tx, userId, PERMISSIONS.INVOICE_PAYMENT_CREATE, target.dossierId);
       const existing = await tx.paiement.findUnique({ where: { id: paymentId }, include: { mouvementFinance: true } });
       if (existing) {
         assertSameRequest([
@@ -219,7 +242,9 @@ export class FacturesService {
    * invoice (dated at the invoice creation) — so a later withdrawal or replacement never hides it.
    * DEV-04.6 — plus the rate frozen on each receipt at its issue (dated at the receipt creation).
    */
-  async derniersTauxAffichage() {
+  async derniersTauxAffichage(userId?: string) {
+    const actor = await this.authorization.actor(userId);
+    if (!this.authorization.holds(actor, PERMISSIONS.INVOICE_CREATE) && !this.authorization.holds(actor, PERMISSIONS.INVOICE_PAYMENT_CREATE)) throw new ForbiddenException('Action non autorisée.');
     const rows = await this.prisma.$queryRaw<{ devise: string; taux: Prisma.Decimal; fixeLe: Date }[]>`
       SELECT DISTINCT ON (t.devise) t.devise, t.taux, t."fixeLe"
       FROM (
@@ -262,7 +287,7 @@ export class FacturesService {
     const motif = typeof dto.motif === 'string' ? dto.motif.trim() : '';
     if (motif.length < 5 || motif.length > 500) throw new BadRequestException('Motif de correction requis (5 à 500 caractères).');
     return treasuryTransaction(this.prisma, async tx => {
-      const permission = this.correctionPermissions ? await this.correctionPermissions.evaluate(userId, tx) : { allowed: false };
+      const permission = { allowed: this.authorization.can(await this.authorization.actor(userId, tx), PERMISSIONS.FINANCE_RATE_CORRECT) };
       if (!permission.allowed) throw new ForbiddenException('Correction du taux d’affichage réservée au rôle COMPTABLE et au responsable principal.');
       const existing = await tx.factureCorrectionTauxAffichage.findUnique({ where: { id: correctionId } });
       if (existing) {

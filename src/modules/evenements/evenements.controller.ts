@@ -13,13 +13,13 @@ export class EvenementsController {
   constructor(private readonly evenementsService: EvenementsService) {}
 
   @Get()
-  findAll(@Query('dossierId') dossierId?: string) {
-    return this.evenementsService.findAll(dossierId);
+  findAll(@CurrentUser() user: CurrentUserPayload, @Query('dossierId') dossierId?: string) {
+    return this.evenementsService.findAll(user.id, dossierId);
   }
 
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.evenementsService.findOne(id);
+  findOne(@Param('id') id: string, @CurrentUser() user: CurrentUserPayload) {
+    return this.evenementsService.findOne(id, user.id);
   }
 
   @Post()
@@ -28,12 +28,12 @@ export class EvenementsController {
   }
 
   @Patch(':id')
-  update(@Param('id') id: string, @Body() dto: UpdateEvenementDto) {
-    return this.evenementsService.update(id, dto);
+  update(@Param('id') id: string, @Body() dto: UpdateEvenementDto, @CurrentUser() user: CurrentUserPayload) {
+    return this.evenementsService.update(id, dto, user.id);
   }
 
   @Delete(':id')
-  remove(@Param('id') id: string) {
-    return this.evenementsService.remove(id);
+  remove(@Param('id') id: string, @CurrentUser() user: CurrentUserPayload) {
+    return this.evenementsService.remove(id, user.id);
   }
 }

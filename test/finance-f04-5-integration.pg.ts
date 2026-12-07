@@ -16,7 +16,6 @@ import { randomUUID } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
@@ -28,21 +27,23 @@ import { DossiersService } from '../src/modules/dossiers/dossiers.service';
 import { ClientsService } from '../src/modules/clients/clients.service';
 import { PaiementsService } from '../src/modules/paiements/paiements.service';
 import { RecusService } from '../src/modules/recus/recus.service';
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 const PARALLEL = 8;
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions, financePermissions);
-const finance = new FinanceService(prisma, activityLog, financePermissions);
-const factures = new FacturesService(prisma, activityLog);
-const provisions = new ProvisionsService(prisma, financePermissions, cancellationPermissions);
-const dashboard = new DashboardService(prisma, financePermissions);
-const dossiers = new DossiersService(prisma, activityLog, financePermissions);
-const clients = new ClientsService(prisma, activityLog);
-const paiementsList = new PaiementsService(prisma);
-const recus = new RecusService(prisma);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const finance = new FinanceService(prisma, activityLog, authzFor(prisma));
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, cancellationPermissions, authzFor(prisma));
+const dashboard = new DashboardService(prisma, authzFor(prisma));
+const dossiers = new DossiersService(prisma, activityLog, authzFor(prisma));
+const clients = new ClientsService(prisma, activityLog, authzFor(prisma));
+const paiementsList = new PaiementsService(prisma, authzFor(prisma));
+const recus = new RecusService(prisma, authzFor(prisma));
 
 const u = { comptable: '', principal: '', avocat: '', juriste: '' };
 let clientId = '';
@@ -65,7 +66,7 @@ const cancel = (provisionId: string, actor = u.comptable, key = randomUUID(), mo
 const withdraw = (provisionId: string, imputationId: string, actor = u.comptable) =>
   provisions.withdrawImputation(provisionId, imputationId, actor, { motif: 'Imputation saisie sur la mauvaise facture' }, randomUUID()) as Promise<any>;
 const preview = (provisionId: string, actor = u.comptable) => cancellations.preview('PROVISION', provisionId, actor) as Promise<any>;
-const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any)).soldeExact;
+const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact;
 const movementOf = async (provisionId: string) => (await prisma.provision.findUniqueOrThrow({ where: { id: provisionId } })).mouvementFinanceId!;
 const statusOf = (r: PromiseSettledResult<unknown>) => (r.status === 'fulfilled' ? 200 : (r.reason?.getStatus?.() ?? r.reason?.code ?? 'ERR'));
 const codeOf = (r: PromiseSettledResult<unknown>) => (r.status === 'rejected' ? r.reason?.getResponse?.()?.code : undefined);
@@ -123,7 +124,7 @@ test('PG — provision jamais imputée : aperçu complet, annulation, provision/
   const recu1 = await prisma.recuEncaissement.findUniqueOrThrow({ where: { id: recu0.id } });
   assert.deepEqual([recu1.numero, recu1.montant.toFixed(2), recu1.mouvementFinanceId], [recu0.numero, '750.50', movementId]);
   assert.equal(await balance(bank), b0, 'balance back to its value before the provision');
-  const listed: any = (await provisions.findAll(dossier)).find((row: any) => row.id === p);
+  const listed: any = (await provisions.findAll(dossier, await acctId())).find((row: any) => row.id === p);
   assert.deepEqual([listed.annule, listed.annulation.motif, listed.montantDisponible, listed.montantImpute, listed.lectureFinanciere.mode, listed.encaissementConfirme],
     [true, MOTIF, 0, 0, 'ANNULEE', false]);
   const log = await prisma.activityLog.findFirstOrThrow({ where: { action: 'ANNULATION_FINANCIERE', entityId: done.id } });
@@ -155,7 +156,7 @@ test('PG — imputations partielle et totale → IMPUTATIONS_ACTIVES (aucune éc
   assert.equal(await prisma.annulationFinanciere.count({ where: { cibleId: { in: [partial, full] } } }), 0);
   // D — every imputation withdrawn: the provision can be cancelled.
   await withdraw(partial, imp.id, u.comptable);
-  assert.equal((await factures.findOne(fac) as any).statut, 'ENVOYEE');
+  assert.equal((await factures.findOne(fac, await acctId()) as any).statut, 'ENVOYEE');
   await cancel(partial);
   await assert.rejects(impute(partial, fac, 100), (e: any) => e.getStatus() === 422 && e.getResponse().code === 'PROVISION_ANNULEE');
   // Database trigger, independent of the application.
@@ -204,9 +205,10 @@ test('PG — permissions (D7) : annuler = canCancelFinancialOperation ; imputer 
   const p = await newProvision(dossier, 600, bank);
   await assert.rejects(cancel(p, u.avocat), (e: any) => e.getStatus() === 403);
   await assert.rejects(cancel(p, u.juriste), (e: any) => e.getStatus() === 403);
-  assert.ok((await preview(p, u.avocat)).blocages.some((b: any) => b.code === 'PERMISSION'));
+  await assert.rejects(preview(p, u.avocat), (e: any) => e.getStatus() === 403); // PERM-03.3: preview reserved to principal / accountant
   await assert.rejects(impute(p, fac, 100, u.juriste), (e: any) => e.getStatus() === 403);
-  const imp = await impute(p, fac, 100, u.avocat); // canCreateMouvement
+  await assert.rejects(impute(p, fac, 100, u.avocat), (e: any) => e.getStatus() === 403); // PERM-03.4: no fallback, an ordinary lawyer cannot impute
+  const imp = await impute(p, fac, 100, u.comptable); // PROVISION_IMPUTE: principal and accountant only (PERM-03.3 contract)
   await assert.rejects(withdraw(p, imp.id, u.avocat), (e: any) => e.getStatus() === 403);
   assert.equal(await prisma.imputationProvision.count({ where: { id: imp.id } }), 1);
   await withdraw(p, imp.id, u.principal); // AUTH-02 principal
@@ -221,7 +223,7 @@ test('PG — retrait d’imputation : frais d’ouverture PAYE → FACTURE (date
   const fac = await newInvoice(dossier);
   const p = await newProvision(dossier, 1280, bank);
   const imp = await impute(p, fac, 1280);
-  assert.deepEqual([(await factures.findOne(fac) as any).statut, (await prisma.fraisOuvertureDossier.findUniqueOrThrow({ where: { id: fee.id } })).statut], ['PAYEE', 'PAYE']);
+  assert.deepEqual([(await factures.findOne(fac, await acctId()) as any).statut, (await prisma.fraisOuvertureDossier.findUniqueOrThrow({ where: { id: fee.id } })).statut], ['PAYEE', 'PAYE']);
   const out: any = await withdraw(p, imp.id, u.comptable);
   assert.equal(out.facture.statutApres, 'ENVOYEE'); // F04.5d.2 contract (was factureMiseAJour.statut)
   const after = await prisma.fraisOuvertureDossier.findUniqueOrThrow({ where: { id: fee.id } });
@@ -265,7 +267,7 @@ test('PG — retrait d’imputation : frais d’ouverture PAYE → FACTURE (date
 test('PG — lectures : dossier, client, liste des paiements, reçus (API, PDF, impression), mouvements, comptes, tableaux de bord — sans double comptage', async () => {
   const dossier = await newDossier();
   const day = new Date().toISOString().slice(0, 10);
-  const fin0 = await finance.getDashboard('COMPTABLE' as any), gen0: any = await dashboard.getSummary('COMPTABLE' as any, '2026-01-01', day);
+  const fin0 = await finance.getDashboard('COMPTABLE' as any, await acctId()), gen0: any = await dashboard.getSummary(await acctId(), '2026-01-01', day);
   const kept = await newProvision(dossier, 400, bank);
   const p = await newProvision(dossier, 900, bank);
   const movementId = await movementOf(p);
@@ -274,29 +276,29 @@ test('PG — lectures : dossier, client, liste des paiements, reçus (API, PDF, 
   const done = await cancel(p);
   const reversalId = done.contrePassations[0].id;
 
-  const ledger: any = await dossiers.getLivrePaiements(dossier, 'COMPTABLE' as any);
+  const ledger: any = await dossiers.getLivrePaiements(dossier, 'COMPTABLE' as any, await acctId());
   const m = ledger.consolidation.montants;
   assert.deepEqual([m.totalProvisionsEncaissees, m.totalProvisionsDisponibles, m.totalProvisions, m.totalEncaisse], ['400.00', '400.00', '0.00', '400.00'], 'cancelled provision excluded, never "unavailable"');
   const row = ledger.consolidation.provisions.find((r: any) => r.id === p);
   assert.deepEqual([row.annule, row.annulation.motif, row.montantInitial, row.montantDisponible, row.mode, row.encaissementConfirme], [true, MOTIF, '900.00', '0.00', 'ANNULEE', false]);
   assert.equal(ledger.consolidation.provisions.find((r: any) => r.id === kept).annule, false);
-  const situation: any = await clients.getLivrePaiements(clientId, { limit: 50 } as any);
+  const situation: any = await clients.getLivrePaiements(clientId, { limit: 50 } as any, u.principal);
   assert.ok(situation.historique.operations.some((op: any) => op.id === 'PROVISION:' + p && op.type === 'PROVISION' && op.statut === 'ANNULE'));
   assert.ok(situation.historique.operations.some((op: any) => op.id === 'ANNULATION:PROVISION:' + p && op.motif === MOTIF));
-  const list: any[] = await paiementsList.findAll();
+  const list: any[] = await paiementsList.findAll(await acctId());
   assert.deepEqual([list.find(r => r.id === p)?.annule, list.find(r => r.id === kept)?.annule], [true, false]);
   // Receipts: kept, flagged, mention in the API, the PDF and the print HTML.
-  const recu: any = await recus.findOne(recu0.id);
+  const recu: any = await recus.findOne(recu0.id, await acctId());
   assert.deepEqual([recu.numero, recu.montantExact, recu.annule, recu.annulation.contrePassationId, recu.annulation.motif, recu.mouvementFinance.id], [recu0.numero, '900.00', true, reversalId, MOTIF, movementId]);
   assert.match(recu.mentionAnnulation, /^ANNULÉ le \d{2}\/\d{2}\/\d{4} par contre-passation — ne constitue plus un encaissement actif\.$/);
-  assert.ok((await recus.generatePrintHtml(recu0.id) as any).includes(recu.mentionAnnulation));
-  const pdf: any = await recus.generatePdf(recu0.id);
+  assert.ok((await recus.generatePrintHtml(recu0.id, await acctId()) as any).includes(recu.mentionAnnulation));
+  const pdf: any = await recus.generatePdf(recu0.id, await acctId());
   assert.ok(pdf.buffer.length > 1000);
-  const activeRecu: any = await recus.findOne((await prisma.recuEncaissement.findUniqueOrThrow({ where: { mouvementFinanceId: await movementOf(kept) } })).id);
+  const activeRecu: any = await recus.findOne((await prisma.recuEncaissement.findUniqueOrThrow({ where: { mouvementFinanceId: await movementOf(kept) } })).id, await acctId());
   assert.deepEqual([activeRecu.annule, activeRecu.annulation, activeRecu.mentionAnnulation], [false, null, null]);
   // Movement lists: structured provision on the original AND its counter-entry (real relations).
-  const mvts: any[] = await finance.findMouvements('COMPTABLE' as any, { caisseId: bank }) as any[];
-  const detail: any = await finance.findCaisse(bank, 'COMPTABLE' as any);
+  const mvts: any[] = await finance.findMouvements('COMPTABLE' as any, { caisseId: bank }, await acctId()) as any[];
+  const detail: any = await finance.findCaisse(bank, 'COMPTABLE' as any, undefined, undefined, await acctId());
   for (const rows of [mvts, detail.mouvements]) {
     const byId = (id: string) => rows.find((r: any) => r.id === id);
     const expected = { id: p, dossierId: dossier, recu: { id: recu0.id, numero: recu0.numero } };
@@ -305,7 +307,7 @@ test('PG — lectures : dossier, client, liste des paiements, reçus (API, PDF, 
     assert.ok(rows.every((r: any) => !('recuEncaissement' in r)));
   }
   // Dashboards: raw movements kept, the pair nets to zero; the other provision is counted once.
-  const fin1 = await finance.getDashboard('COMPTABLE' as any), gen1: any = await dashboard.getSummary('COMPTABLE' as any, '2026-01-01', day);
+  const fin1 = await finance.getDashboard('COMPTABLE' as any, await acctId()), gen1: any = await dashboard.getSummary(await acctId(), '2026-01-01', day);
   const xof = (d: any) => d.totauxParDevise.find((t: any) => t.devise === 'XOF');
   assert.equal(xof(fin1).solde, new Prisma.Decimal(xof(fin0).solde).plus(400).toFixed(2));
   assert.equal(gen1.totalEntrees, gen0.totalEntrees, 'cancelled provision: entry and counter-entry net to zero in the period');
@@ -430,7 +432,7 @@ test('PG — cohérence finale : invariant tenu, soldes = recalcul SQL, aucun so
   assert.equal(await brokenInvariant(), 0n);
   const doubles = await prisma.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM (SELECT "contrePasseMouvementId" FROM "MouvementFinance" WHERE "contrePasseMouvementId" IS NOT NULL GROUP BY 1 HAVING count(*) > 1) d`;
   assert.equal(doubles[0].n, 0n);
-  for (const acc of await finance.findCaisses('COMPTABLE' as any) as any[]) {
+  for (const acc of await finance.findCaisses('COMPTABLE' as any, await acctId()) as any[]) {
     const [sql] = await prisma.$queryRaw<{ solde: string }[]>`
       SELECT (c."soldeInitial"
         + COALESCE((SELECT sum(m."montant") FROM "MouvementFinance" m WHERE m."caisseId" = c."id" AND m."type" = 'ENTREE'), 0)

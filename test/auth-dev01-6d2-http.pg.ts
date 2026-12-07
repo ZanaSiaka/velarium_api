@@ -15,6 +15,10 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { AddressInfo } from 'node:net';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmdirSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import * as bcrypt from 'bcryptjs';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
@@ -121,16 +125,35 @@ after(async () => { await full?.app.close(); await db.$disconnect(); });
 // ------------------------------------------------------------------------------------------ sessions of the previous version
 
 /**
- * Sessions created by the PREVIOUS version (HEAD 11a6e02, before DEV-01.6d.2) must stay valid with the new
- * code until their normal expiry. HEAD's sources are extracted by `git archive` into VELARIUM_HEAD_SRC
- * (outside the repository, node_modules/generated linked) and loaded by ts-node: the session and its JWT
+ * Sources of the previous version = the last commit (`git archive HEAD`), extracted OUTSIDE the repository with the generated
+ * Prisma client linked (the schema changes since then are additive). VELARIUM_HEAD_SRC still overrides it with another tree.
+ */
+let extractedHead: string | undefined;
+function extractHeadSources(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'velarium-head-'));
+  const apiRoot = resolve(__dirname, '..');
+  execFileSync('git', ['archive', '--format=tar', '-o', join(dir, 'head.tar'), 'HEAD', 'src', 'tsconfig.json', 'package.json'], { cwd: apiRoot });
+  execFileSync('tar', ['-xf', 'head.tar'], { cwd: dir }); // relative name: no drive letter for tar to misread
+  symlinkSync(join(apiRoot, 'generated'), join(dir, 'generated'), 'junction');
+  return (extractedHead = dir);
+}
+after(() => {
+  if (!extractedHead) return;
+  rmdirSync(join(extractedHead, 'generated')); // removes the link only, never the generated client itself
+  rmSync(extractedHead, { recursive: true, force: true });
+});
+
+/**
+ * Sessions created by the PREVIOUS version (the last commit) must stay valid with the new
+ * code until their normal expiry. HEAD's sources are extracted by `git archive` (see above)
+ * and loaded by ts-node: the session and its JWT
  * are created by HEAD's real code, on this disposable database, then checked by the new code.
  * Passport keeps ONE 'jwt' strategy per process (last created wins): the HEAD app is closed and the
  * new full app is started AFTERWARDS, so every later test runs the new strategy.
  */
 test('Compatibilité : sessions OTP créées par la version précédente (HEAD) valides ; révoquées et historiques refusées', async () => {
-  const headRoot = process.env.VELARIUM_HEAD_SRC;
-  assert.ok(headRoot && require('node:fs').existsSync(`${headRoot}/src/modules/auth/auth.module.ts`), 'VELARIUM_HEAD_SRC must contain the HEAD sources');
+  const headRoot = process.env.VELARIUM_HEAD_SRC || extractHeadSources();
+  assert.ok(existsSync(`${headRoot}/src/modules/auth/auth.module.ts`), 'the previous version sources are required');
   // Package imports from the HEAD tree resolve to THIS repository's node_modules (same @nestjs/core,
   // passport, prisma runtime instances: a Windows junction is not real-pathed by the module loader).
   const nodePath = require('node:path'), NodeModule = require('node:module');
@@ -154,8 +177,13 @@ test('Compatibilité : sessions OTP créées par la version précédente (HEAD) 
   const { JwtAuthGuard: HeadJwtGuard } = head('src/common/guards/jwt-auth.guard');
   const { RolesGuard: HeadRolesGuard } = head('src/common/guards/roles.guard');
   const { LOGIN_OTP_EMAIL_TRANSPORT: HEAD_TRANSPORT } = head('src/modules/auth/login-security/login-otp-mailer');
-  const { readAuth2faMode } = head('src/modules/auth/login-security/auth-2fa-mode');
-  assert.equal(readAuth2faMode({ AUTH_2FA_REQUIRED: 'true' }), 'REQUIRED', 'really the previous version (mode switch present)');
+  // Current mandatory-authentication contract of the previous version: no mode switch exists any more; the legacy
+  // variable is only a compatibility check (absent or "true" accepted, anything else refuses to start).
+  const { assertAuth2faCompatibility, Auth2faConfigurationError } = head('src/modules/auth/login-security/auth-2fa-mode');
+  assert.doesNotThrow(() => assertAuth2faCompatibility({}));
+  assert.doesNotThrow(() => assertAuth2faCompatibility({ AUTH_2FA_REQUIRED: 'true' }));
+  for (const value of ['false', '', 'TRUE', '0']) assert.throws(() => assertAuth2faCompatibility({ AUTH_2FA_REQUIRED: value }), Auth2faConfigurationError, `AUTH_2FA_REQUIRED=${JSON.stringify(value)}`);
+  assert.equal(typeof head('src/modules/auth/login-security/auth-2fa-mode').readAuth2faMode, 'undefined', 'really the mandatory-OTP version (no mode switch)');
   const { APP_GUARD } = require('@nestjs/core');
   const moduleRef = await Test.createTestingModule({ imports: [HeadPrisma, HeadAuth, HeadUsers],
     providers: [{ provide: APP_GUARD, useClass: HeadJwtGuard }, { provide: APP_GUARD, useClass: HeadRolesGuard }] })
@@ -301,14 +329,21 @@ test('Mot de passe oublié (RESET-02) : réponse générique attestée ; la dema
 
 test('Google Calendar : le retour OAuth public ne crée jamais de session ni de cookie', async () => {
   const sessionsBefore = await db.authSession.count();
+  const savedWeb = process.env.WEB_URL;
+  // DEPLOY-02 — without a configured return address nothing is redirected (and nothing is created).
+  delete process.env.WEB_URL;
+  const unconfigured = await call(full, '/google-calendar/callback?code=abc', { method: 'GET' });
+  assert.deepEqual([unconfigured.status, unconfigured.headers.get('location'), unconfigured.headers.get('set-cookie')], [503, null, null]);
+  process.env.WEB_URL = 'https://app.cabinet.test';
   for (const query of ['', '?code=abc', '?code=abc&state=forged.state.value', `?code=abc&state=${randomBytes(48).toString('base64url')}`]) {
     const r = await call(full, `/google-calendar/callback${query}`, { method: 'GET' });
     assert.equal(r.status, 302, query);
     const location = r.headers.get('location') ?? '';
-    assert.match(location, /\/settings\/integrations\?googleCalendar=/);
+    assert.match(location, /^https:\/\/app\.cabinet\.test\/settings\/integrations\?googleCalendar=/);
     assert.doesNotMatch(location + r.text, /accessToken|eyJ/);
     assert.equal(r.headers.get('set-cookie'), null);
   }
+  if (savedWeb === undefined) delete process.env.WEB_URL; else process.env.WEB_URL = savedWeb;
   assert.equal(await db.authSession.count(), sessionsBefore);
 });
 

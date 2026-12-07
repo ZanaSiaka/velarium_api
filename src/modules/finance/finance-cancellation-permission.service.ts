@@ -1,13 +1,8 @@
-import {
-  ForbiddenException,
-  Injectable,
-  ServiceUnavailableException,
-  UnauthorizedException,
-} from '@nestjs/common';
+import { ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
 import { Prisma, Role } from '../../../generated/prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
-import { InvitationAuthorizationService } from '../auth/invitations/invitation-authorization.service';
-import { FinancePermissionService } from './finance-permission.service';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { PERMISSIONS } from '../../common/authorization/permissions';
 
 export type CancellationPermissionReason =
   'INACTIF' | 'SANS_ACCES_FINANCE' | 'NON_HABILITE';
@@ -17,22 +12,16 @@ export type CancellationPermission = Readonly<{
 }>;
 
 /**
- * FINANCE F04.2 — `canCancelFinancialOperation`, decided server-side only (decision D2):
- *   active account
- *   AND a role with Finance access (FinancePermissionService.canViewFinance)
- *   AND (role COMPTABLE  OR  principal responsible designated by AUTH-02).
- * General Finance access is NOT a cancellation right: an ordinary AVOCAT is refused. AUTH-02
- * delegates get nothing from their delegation. AUTH-02 is only READ, through its existing service:
- * an uninitialised or inoperative authority (principal inactive or no longer AVOCAT → 503 in
- * AUTH-02) means "not principal" here; any other error (database, serialization) is rethrown so
- * the enclosing financial transaction can retry.
+ * FINANCE F04.2 / PERM-03.4 — `canCancelFinancialOperation`, decided server-side only and now UNIFIED with the central
+ * authorization foundation (PERM-03.1): the decision is the permission FINANCE_CANCEL (principal lawyer + accountant), read
+ * from the database. There is no second source of truth any more (no direct InvitationAuthorizationService call, no role
+ * list kept here). Reasons are kept for the existing messages only. Fail-closed: any unknown or inactive actor is refused.
  */
 @Injectable()
 export class FinanceCancellationPermissionService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly finance: FinancePermissionService,
-    private readonly invitations: InvitationAuthorizationService,
+    private readonly authorization: AuthorizationService,
   ) {}
 
   async evaluate(
@@ -40,17 +29,17 @@ export class FinanceCancellationPermissionService {
     db: Prisma.TransactionClient | PrismaService = this.prisma,
   ): Promise<CancellationPermission> {
     if (!actorId) return { allowed: false, reason: 'INACTIF' };
-    const actor = await db.user.findUnique({
-      where: { id: actorId },
-      select: { active: true, role: true },
-    });
-    if (!actor?.active) return { allowed: false, reason: 'INACTIF' };
-    if (!this.finance.canViewFinance(actor.role))
-      return { allowed: false, reason: 'SANS_ACCES_FINANCE' };
-    if (actor.role === Role.COMPTABLE) return { allowed: true, reason: null };
-    return (await this.isPrincipal(actorId, db))
-      ? { allowed: true, reason: null }
-      : { allowed: false, reason: 'NON_HABILITE' };
+    let actor;
+    try { actor = await this.authorization.actor(actorId, db); }
+    catch (error) {
+      if (error instanceof UnauthorizedException) return { allowed: false, reason: 'INACTIF' };
+      throw error;
+    }
+    if (this.authorization.can(actor, PERMISSIONS.FINANCE_CANCEL)) return { allowed: true, reason: null };
+    // Reason only refines the message: a profile that never holds any financial right vs a profile that holds some.
+    return actor.role === Role.AVOCAT || actor.role === Role.COMPTABLE
+      ? { allowed: false, reason: 'NON_HABILITE' }
+      : { allowed: false, reason: 'SANS_ACCES_FINANCE' };
   }
 
   async require(
@@ -62,25 +51,6 @@ export class FinanceCancellationPermissionService {
       throw new ForbiddenException(
         CANCELLATION_PERMISSION_MESSAGES[permission.reason!],
       );
-  }
-
-  private async isPrincipal(
-    actorId: string,
-    db: Prisma.TransactionClient | PrismaService,
-  ): Promise<boolean> {
-    try {
-      return (
-        (await this.invitations.capabilities(actorId, db)).kind === 'PRINCIPAL'
-      );
-    } catch (error) {
-      if (
-        error instanceof ForbiddenException ||
-        error instanceof ServiceUnavailableException ||
-        error instanceof UnauthorizedException
-      )
-        return false;
-      throw error;
-    }
   }
 }
 

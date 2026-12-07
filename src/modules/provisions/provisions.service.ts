@@ -7,7 +7,8 @@ import { FINANCE_TRANSACTION_LIMITS, financeReadTransaction, lockTreasuryAccount
 import { exactMoney } from '../../common/finance/financial-read';
 import { allocateBillingNumber, BILLING_PROVISION_INCLUDE, billingAmount, lockBillingRows, openingFeeSettlementLog, serializeBillingProvision } from '../../common/finance/billing';
 import { currentImputationState, IMPUTATION_WITHDRAWAL_REASON_MAX, IMPUTATION_WITHDRAWAL_REASON_MIN, ImputationContext, imputationCreationAnalysis, imputationSummary, imputationWithdrawalAnalysis, readImputationContext, WITHDRAWAL_CONSEQUENCES, WithdrawalBlock } from '../../common/finance/imputation-context';
-import { FinancePermissionService } from '../finance/finance-permission.service';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { PERMISSIONS, Permission } from '../../common/authorization/permissions';
 import { FinanceCancellationPermissionService } from '../finance/finance-cancellation-permission.service';
 import { ACTIVE_IMPUTATION_WHERE } from '../../common/finance/imputation-history';
 import { readProvisionResult } from '../../common/finance/billing-tree-read';
@@ -40,25 +41,39 @@ async function readProvisionAnswer(tx: Prisma.TransactionClient, id: string): Pr
 export class ProvisionsService {
   constructor(
     private readonly prisma: PrismaService,
-    // FINANCE F04.5 (D7) — explicit rights: canCreateMouvement to impute, canCancelFinancialOperation
-    // to withdraw an imputation (it undoes a settlement). Same services as Finance.
-    private readonly financePermissions: FinancePermissionService,
+    // Withdrawing an imputation (it undoes a settlement) is the cancellation right (FINANCE_CANCEL), unified with the foundation.
     private readonly cancellationPermissions: FinanceCancellationPermissionService,
+    // PERM-03.4 — central authorization is MANDATORY (fail-closed): no optional injection, no role-based fallback.
+    private readonly authorization: AuthorizationService,
   ) {}
 
-  /** canCreateMouvement, read inside the transaction (active account required). */
+  /** PERM-03.3 — imputation is reserved to the principal and the accountant; read inside the transaction (active account required). */
   private async requireMovementWriter(userId: string, tx: Prisma.TransactionClient) {
-    const user = await tx.user.findUnique({ where: { id: userId }, select: { active: true, role: true } });
-    if (!user?.active) throw new ForbiddenException('Compte absent ou inactif.');
-    this.financePermissions.require(this.financePermissions.canCreateMouvement(user.role), 'Imputation de provision non autorisée.');
+    const actor = await this.authorization.actor(userId, tx).catch(() => null);
+    if (!actor) throw new ForbiddenException('Compte absent ou inactif.');
+    if (!this.authorization.can(actor, PERMISSIONS.PROVISION_IMPUTE)) throw new ForbiddenException('Imputation de provision réservée au principal et au comptable.');
+  }
+
+  /** PERM-03.3 — provision right on a dossier; provisions of a dossier the lawyer is not assigned to are never revealed. */
+  private async authorizeProvision(db: Prisma.TransactionClient | PrismaService, userId: string | undefined, permission: Permission, dossierId: string | null | undefined) {
+    const actor = await this.authorization.actor(userId, db);
+    await this.authorization.assertFinanceOnDossier(actor, permission, dossierId, db);
   }
   // ============================================================
   // LISTE DES PROVISIONS
   // ============================================================
 
 
-  async findAll(dossierId?: string) {
-    const rows = await this.prisma.provision.findMany({ where: dossierId ? { dossierId } : undefined, orderBy: { datePaiement: 'desc' }, include: BILLING_PROVISION_INCLUDE });
+  async findAll(dossierId?: string, userId?: string) {
+    // PERM-03.3 — principal / accountant: every provision; ordinary lawyer: the provisions of his assigned dossiers only.
+    let scope: Prisma.ProvisionWhereInput | undefined;
+    const actor = await this.authorization.actor(userId);
+    if (!this.authorization.holds(actor, PERMISSIONS.PROVISION_READ)) throw new ForbiddenException('Action non autorisée.');
+    const allowed = await this.authorization.financeDossierIds(actor, PERMISSIONS.PROVISION_READ);
+    if (allowed) scope = { dossierId: { in: allowed } };
+    const rows = await this.prisma.provision.findMany({
+      where: dossierId && scope ? { AND: [{ dossierId }, scope] } : dossierId ? { dossierId } : scope,
+      orderBy: { datePaiement: 'desc' }, include: BILLING_PROVISION_INCLUDE });
     return rows.map(serializeBillingProvision);
   }
 
@@ -117,6 +132,8 @@ export class ProvisionsService {
     const provision =
       await treasuryTransaction(this.prisma,
           async (tx) => {
+            // PERM-03.3 — principal, accountant, or a lawyer ASSIGNED to the dossier; decided inside the transaction, before the replay.
+            await this.authorizeProvision(tx, userId, PERMISSIONS.PROVISION_CREATE, dto.dossierId);
             const existing = await tx.provision.findUnique({ where: { id }, include: { mouvementFinance: { include: { recuEncaissement: { select: { deviseAffichage: true, tauxAffichage: true } } } } } });
             if (existing) {
               assertSameRequest([
@@ -472,7 +489,8 @@ export class ProvisionsService {
       this.cancellationPermissions.evaluate(actorId),
       financeReadTransaction(this.prisma, tx => readImputationContext(tx, { provisionId, factureId: null, imputationId, actorId })),
     ]);
-    if (!permission.allowed && permission.reason !== 'NON_HABILITE') await this.cancellationPermissions.require(actorId);
+    // PERM-03.3 — the withdrawal preview is reserved to those who may withdraw (principal, accountant): an ordinary lawyer gets 403 and no data.
+    if (!permission.allowed) await this.cancellationPermissions.require(actorId);
     const target = requireWithdrawalTarget(ctx, provisionId);
     const analysis = imputationWithdrawalAnalysis(target, permission.allowed);
     return {

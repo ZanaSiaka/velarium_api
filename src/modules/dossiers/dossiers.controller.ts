@@ -20,9 +20,7 @@ import {
 import { DossiersService } from './dossiers.service'
 import { CreateDossierDto } from './dto/create-dossier.dto'
 import { UpdateDossierDto } from './dto/update-dossier.dto'
-import { Roles } from '../../common/decorators/roles.decorator'
-import { Role } from '../../../generated/prisma/client'
-import { ActivityLogService } from '../activity-log/activity-log.service'
+import { ActivityJournalService } from '../activity-log/activity-journal.service'
 import { DossierHistoryQueryDto } from '../activity-log/dto/dossier-history-query.dto'
 
 @ApiTags('dossiers')
@@ -31,7 +29,7 @@ import { DossierHistoryQueryDto } from '../activity-log/dto/dossier-history-quer
 export class DossiersController {
   constructor(
     private readonly dossiersService: DossiersService,
-    private readonly activityLogService: ActivityLogService,
+    private readonly activityJournal: ActivityJournalService,
   ) { }
 
   // ============================================================
@@ -61,27 +59,26 @@ export class DossiersController {
   @Get(':id/livre-paiements')
   @Header('Cache-Control', 'private, no-store')
   getLivrePaiements(@Param('id') id: string, @CurrentUser() user: CurrentUserPayload) {
-    return this.dossiersService.getLivrePaiements(id, user.role)
+    return this.dossiersService.getLivrePaiements(id, user.role, user.id)
   }
 
+  // PERM-05.1 — no JWT-based @Roles here: the decision (principal + assigned lawyers) is taken from the database below.
   @Get(':id/historique')
-  @Roles(Role.AVOCAT)
   @Header('Cache-Control', 'private, no-store')
   async history(
     @Param('id') id: string,
     @CurrentUser() user: CurrentUserPayload,
     @Query() query: DossierHistoryQueryDto,
   ) {
-    await this.activityLogService.assertDossierHistoryAccess(user.id)
-    // Reuse current dossier access rules; do not add an assignment restriction.
-    await this.dossiersService.findOne(id)
-    return this.activityLogService.findDossierHistory(id, user.id, query)
+    // PERM-03.2 — principal and assigned lawyers only (decision from the database, scoped to THIS dossier).
+    await this.dossiersService.assertHistoryAccess(id, user.id)
+    return this.activityJournal.findDossierHistory(id, user.id, query)
   }
   @Header('Cache-Control', 'private, no-store')
   @Get('frais-ouverture')
   findFraisOuverture(@CurrentUser() user: CurrentUserPayload) {
     return this.dossiersService
-      .findFraisOuverture(user.role);
+      .findFraisOuverture(user.role, user.id);
   }
 
   @Header('Cache-Control', 'private, no-store')

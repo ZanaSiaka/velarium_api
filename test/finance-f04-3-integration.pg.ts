@@ -15,21 +15,22 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
 import { InvitationAuthorizationService } from '../src/modules/auth/invitations/invitation-authorization.service';
 import { DashboardService } from '../src/modules/dashboard/dashboard.service';
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 const PARALLEL = 8;
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions, financePermissions);
-const finance = new FinanceService(prisma, activityLog, financePermissions);
-const dashboard = new DashboardService(prisma, financePermissions);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const finance = new FinanceService(prisma, activityLog, authzFor(prisma));
+const dashboard = new DashboardService(prisma, authzFor(prisma));
 
 const u = { comptable: '', principal: '', avocat: '', delegue: '', juriste: '' };
 const MOTIF = 'Transfert saisi sur le mauvais compte';
@@ -42,7 +43,7 @@ const transferTo = (from: string, to: string, montant: number) =>
 const exitFrom = (caisseId: string, montant: number) =>
   finance.createManualMouvement({ moyenPaiement: 'VIREMENT', type: 'SORTIE', montant, categorie: 'ACHAT', caisseId, source: 'ACHAT', date: '2026-11-22' } as any, u.comptable, 'COMPTABLE' as any, randomUUID());
 const cancel = (cibleId: string, actor = u.comptable, key = randomUUID(), motif = MOTIF) => cancellations.cancel({ cible: 'MOUVEMENT', cibleId, motif }, actor, key);
-const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any)).soldeExact;
+const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact;
 const statusOf = (r: PromiseSettledResult<unknown>) => (r.status === 'fulfilled' ? 200 : (r.reason?.getStatus?.() ?? r.reason?.code ?? 'ERR'));
 
 before(async () => {
@@ -87,17 +88,17 @@ test('PG — transfert XOF annulé : un seul TRANSFERT inverse B→A, soldes des
   const meta = log.metadata as Record<string, unknown>;
   assert.deepEqual([meta.nature, meta.caisseId, meta.caisseDestinationId, meta.contrePassationCaisseId, meta.contrePassationCaisseDestinationId], ['TRANSFERT', A, B, B, A]);
   assert.equal(meta.motif, MOTIF);
-  const list: any = await finance.findMouvements('COMPTABLE' as any, { caisseId: A });
+  const list: any = await finance.findMouvements('COMPTABLE' as any, { caisseId: A }, await acctId());
   assert.ok(list.some((row: any) => row.id === original.id && row.annulationOrigine) && list.some((row: any) => row.contrePasseMouvementId === original.id), 'les deux lignes visibles');
 });
 
 test('PG — statistiques : un transfert et sa contre-passation ne changent ni recettes ni dépenses', async () => {
   const A = await account('Stat A', '100000.00'), B = await account('Stat B');
   const day = new Date().toISOString().slice(0, 10);
-  const fin0 = await finance.getDashboard('COMPTABLE' as any), gen0: any = await dashboard.getSummary('COMPTABLE' as any, '2026-01-01', day);
+  const fin0 = await finance.getDashboard('COMPTABLE' as any, await acctId()), gen0: any = await dashboard.getSummary(await acctId(), '2026-01-01', day);
   const original = await transferTo(A, B, 40000);
   await cancel(original.id);
-  const fin1 = await finance.getDashboard('COMPTABLE' as any), gen1: any = await dashboard.getSummary('COMPTABLE' as any, '2026-01-01', day);
+  const fin1 = await finance.getDashboard('COMPTABLE' as any, await acctId()), gen1: any = await dashboard.getSummary(await acctId(), '2026-01-01', day);
   const xof = (d: any) => d.totauxParDevise.find((t: any) => t.devise === 'XOF');
   assert.deepEqual([xof(fin1).totalEntrees, xof(fin1).totalSorties], [xof(fin0).totalEntrees, xof(fin0).totalSorties]);
   assert.equal(xof(fin1).solde, xof(fin0).solde, 'solde global inchangé (comptes créés avant la mesure)');
@@ -207,8 +208,8 @@ test('PG — permissions : AVOCAT ordinaire, délégué AUTH-02, JURISTE → 403
   const byPrincipal = await cancel(t1.id, u.principal);
   assert.equal(byPrincipal.auteur.id, u.principal);
   await cancel(t2.id, u.comptable);
-  const preview = await cancellations.preview('MOUVEMENT', (await transferTo(A, B, 300)).id, u.avocat);
-  assert.ok(preview.blocages.some(b => b.code === 'PERMISSION'));
+  // PERM-03.3: the preview is reserved to the principal / accountant.
+  await assert.rejects(cancellations.preview('MOUVEMENT', (await transferTo(A, B, 300)).id, u.avocat), (e: any) => e.getStatus() === 403);
 });
 
 test('PG — contre-passation d’un transfert non annulable ; seconde contre-passation refusée par la base', async () => {
@@ -234,7 +235,7 @@ test('PG — non-régression F04.2 / F03 : annulation d’entrée et idempotence
 });
 
 test('PG — cohérence finale : soldes de l’application = recalcul SQL ; aucun solde négatif', async () => {
-  for (const row of await finance.findCaisses('COMPTABLE' as any)) {
+  for (const row of await finance.findCaisses('COMPTABLE' as any, await acctId())) {
     const [sql] = await prisma.$queryRaw<{ solde: string }[]>`
       SELECT (c."soldeInitial"
         + coalesce((SELECT sum(CASE WHEN m."type" = 'ENTREE' THEN m."montant" ELSE -m."montant" END) FROM "MouvementFinance" m WHERE m."caisseId" = c."id"), 0)

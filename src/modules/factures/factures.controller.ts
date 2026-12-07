@@ -17,20 +17,20 @@ export class FacturesController {
   constructor(private readonly facturesService: FacturesService) {}
 
   @Get()
-  findAll(@Query('dossierId') dossierId?: string) {
-    return this.facturesService.findAll(dossierId);
+  findAll(@CurrentUser() user: CurrentUserPayload, @Query('dossierId') dossierId?: string) {
+    return this.facturesService.findAll(dossierId, user.id);
   }
 
   // DEV-04.4 — declared BEFORE ':id': last display rate per currency, proposed (never imposed).
   @Get('taux-affichage/derniers')
-  derniersTauxAffichage() {
-    return this.facturesService.derniersTauxAffichage();
+  derniersTauxAffichage(@CurrentUser() user: CurrentUserPayload) {
+    return this.facturesService.derniersTauxAffichage(user.id);
   }
 
   // DEV-07 — PDF of the invoice (same permissions as the invoice sheet). `inline=1` serves it for printing.
   @Get(':id/pdf')
-  async pdf(@Param('id') id: string, @Query('inline') inline: string | undefined, @Res({ passthrough: true }) response: Response) {
-    const { buffer, filename } = await this.facturesService.generatePdf(id);
+  async pdf(@Param('id') id: string, @CurrentUser() user: CurrentUserPayload, @Query('inline') inline: string | undefined, @Res({ passthrough: true }) response: Response) {
+    const { buffer, filename } = await this.facturesService.generatePdf(id, user.id);
     response.setHeader('Content-Type', 'application/pdf');
     response.setHeader('Content-Disposition', `${inline === '1' ? 'inline' : 'attachment'}; filename="${filename}"`);
     response.setHeader('Content-Length', buffer.length);
@@ -39,13 +39,13 @@ export class FacturesController {
   }
 
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.facturesService.findOne(id);
+  findOne(@Param('id') id: string, @CurrentUser() user: CurrentUserPayload) {
+    return this.facturesService.findOne(id, user.id);
   }
 
   @Post('preview')
-  preview(@Body() dto: CreateFactureDto) {
-    return this.facturesService.preview(dto);
+  preview(@Body() dto: CreateFactureDto, @CurrentUser() user: CurrentUserPayload) {
+    return this.facturesService.preview(dto, user.id);
   }
 
   // FINANCE F03 — Idempotency-Key (UUID v4) required on both creations; see common/finance/idempotency.ts.

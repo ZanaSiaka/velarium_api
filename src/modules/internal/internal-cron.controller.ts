@@ -7,6 +7,8 @@ import { TEMP_OBJECT_MAX_AGE_MS } from '../../common/storage/direct-upload';
 import { InvitationDeliveryWorker } from '../auth/invitations/invitation-delivery.worker';
 import { NotificationEmailService } from '../notifications/notification-email.service';
 import { SanctionsStorageService } from '../sanctions/sanctions-storage.service';
+import { PrismaService } from '../../prisma/prisma.service';
+import { purgeAbandonedUserPieces } from '../users/user-pieces.service';
 import { CronSecretGuard } from './cron-secret.guard';
 
 /** Hard budget of one invocation: well below the function duration (the next invocation takes over what is left). */
@@ -29,6 +31,7 @@ export class InternalCronController {
     private readonly invitations: InvitationDeliveryWorker,
     private readonly s3: S3Service,
     private readonly sanctions: SanctionsStorageService,
+    private readonly prisma: PrismaService,
   ) {}
 
   private async once<T>(name: string, work: () => Promise<T>): Promise<T | { skipped: true }> {
@@ -59,6 +62,8 @@ export class InternalCronController {
     return this.once('maintenance', async () => ({
       contrats: await this.s3.purgeExpiredUserContractUploads(TEMP_OBJECT_MAX_AGE_MS),
       sanctions: await this.sanctions.purgeExpiredUploads(TEMP_OBJECT_MAX_AGE_MS),
+      // PERM-05.1 — administrative pieces uploaded but never registered (generated keys only, 24 h old, no record).
+      pieces: await purgeAbandonedUserPieces(this.s3, this.prisma),
     }));
   }
 }

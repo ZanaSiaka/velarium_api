@@ -13,8 +13,10 @@ export function receiptCancellationMention(annulation: { date: Date | string } |
     return `ANNULÉ le ${day} par contre-passation — ne constitue plus un encaissement actif.`;
 }
 import {
+    ForbiddenException,
     Injectable,
     NotFoundException,
+    Optional,
 } from '@nestjs/common';
 
 import PDFDocument from 'pdfkit';
@@ -22,6 +24,8 @@ import PDFDocument from 'pdfkit';
 import {
     PrismaService,
 } from '../../prisma/prisma.service';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { PERMISSIONS } from '../../common/authorization/permissions';
 
 function num(
     value: unknown,
@@ -84,7 +88,33 @@ export class RecusService {
     constructor(
         private readonly prisma:
             PrismaService,
+        // PERM-03.4 — central authorization is MANDATORY (fail-closed).
+        private readonly authorization: AuthorizationService,
     ) { }
+
+    /**
+     * PERM-03.3 — rows the actor may read. Principal / accountant: every receipt. Ordinary lawyer: the receipts of his ASSIGNED
+     * dossiers. Secretariat: ONLY the opening-fee receipts it issued itself (dedicated workflow). Anything else: 403.
+     * `restricted` also strips the account identifiers (institution, number, holder) from what is returned.
+     */
+    private async receiptScope(userId: string | undefined): Promise<{ where?: PrismaNs.RecuEncaissementWhereInput; restricted: boolean }> {
+        const actor = await this.authorization.actor(userId);
+        if (this.authorization.hasGlobal(actor, PERMISSIONS.RECEIPT_READ)) return { restricted: false };
+        const clauses: PrismaNs.RecuEncaissementWhereInput[] = [];
+        if (this.authorization.holds(actor, PERMISSIONS.RECEIPT_READ)) {
+            const ids = await this.authorization.financeDossierIds(actor, PERMISSIONS.RECEIPT_READ);
+            clauses.push({ dossierId: { in: ids ?? [] } });
+        }
+        if (this.authorization.holds(actor, PERMISSIONS.FINANCE_OPENING_RECEIPT_READ)) clauses.push({ type: 'FRAIS_OUVERTURE_DOSSIER', createdById: actor.id });
+        if (!clauses.length) throw new ForbiddenException('Action non autorisée.');
+        return { where: { OR: clauses }, restricted: true };
+    }
+
+    private mask<T extends { mouvementFinance?: { caisse?: { id: string; nom: string; type: unknown; devise?: unknown } | null } | null }>(recu: T, restricted: boolean): T {
+        const caisse = recu.mouvementFinance?.caisse;
+        if (!restricted || !caisse) return recu;
+        return { ...recu, mouvementFinance: { ...recu.mouvementFinance, caisse: { id: caisse.id, nom: caisse.nom, type: caisse.type, devise: caisse.devise } } };
+    }
 
     // ============================================================
     // INCLUDE COMMUN
@@ -184,17 +214,16 @@ export class RecusService {
 
     async findAll(
         dossierId?: string,
+        userId?: string,
     ) {
+        const scope = await this.receiptScope(userId);
+        const requested: PrismaNs.RecuEncaissementWhereInput | undefined = dossierId ? { dossierId } : undefined;
         const recus =
             await this.prisma
                 .recuEncaissement
                 .findMany({
                     where:
-                        dossierId
-                            ? {
-                                dossierId,
-                            }
-                            : undefined,
+                        requested && scope.where ? { AND: [requested, scope.where] } : requested ?? scope.where,
 
                     orderBy: {
                         dateEmission:
@@ -208,7 +237,7 @@ export class RecusService {
         return recus.map(
             (recu) =>
                 this.serialize(
-                    recu,
+                    this.mask(recu, scope.restricted),
                 ),
         );
     }
@@ -219,14 +248,14 @@ export class RecusService {
 
     async findOne(
         id: string,
+        userId?: string,
     ) {
+        const scope = await this.receiptScope(userId);
         const recu =
             await this.prisma
                 .recuEncaissement
-                .findUnique({
-                    where: {
-                        id,
-                    },
+                .findFirst({
+                    where: scope.where ? { AND: [{ id }, scope.where] } : { id },
 
                     include:
                         this.include,
@@ -239,7 +268,7 @@ export class RecusService {
         }
 
         return this.serialize(
-            recu,
+            this.mask(recu, scope.restricted),
         );
     }
 
@@ -314,6 +343,7 @@ export class RecusService {
 
     async generatePdf(
         id: string,
+        userId?: string,
     ): Promise<{
         buffer: Buffer;
         filename: string;
@@ -321,6 +351,7 @@ export class RecusService {
         const recu =
             await this.findOne(
                 id,
+                userId,
             );
 
         const buffer =
@@ -657,10 +688,12 @@ export class RecusService {
 
     async generatePrintHtml(
         id: string,
+        userId?: string,
     ): Promise<string> {
         const recu =
             await this.findOne(
                 id,
+                userId,
             );
 
         const moyenPaiement =

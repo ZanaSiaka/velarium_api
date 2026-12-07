@@ -27,7 +27,6 @@ import {
 import {
     FinanceService,
 } from './finance.service';
-import { FinancePermissionService } from './finance-permission.service';
 import { FinanceCancellationService } from './finance-cancellation.service';
 import { FinanceCancellationPermissionService } from './finance-cancellation-permission.service';
 import { CreateAnnulationDto } from './dto/create-annulation.dto';
@@ -66,7 +65,6 @@ export class FinanceController {
 
         private readonly financeAttachmentsService:
             FinanceAttachmentsService,
-        private readonly financePermissions: FinancePermissionService,
         private readonly cancellations: FinanceCancellationService,
         private readonly cancellationPermissions: FinanceCancellationPermissionService,
     ) { }
@@ -77,7 +75,27 @@ export class FinanceController {
         // FINANCE F04.2 — the cancellation right is evaluated from the database (role, active,
         // AUTH-02 principal), never inferred from general Finance access.
         const cancellation = await this.cancellationPermissions.evaluate(user.id);
-        return { ...this.financePermissions.getFinancePermissions(user.role), canCancelFinancialOperation: cancellation.allowed };
+        // PERM-03.3 — the contract is computed from the database (account, principal designation, role), never from the token:
+        // global rights for the principal and the accountant, `portee` = DOSSIERS_AFFECTES for ordinary lawyers, etc.
+        return { ...(await this.financeService.permissionsContract(user.id)), canCancelFinancialOperation: cancellation.allowed };
+    }
+
+    // ============================================================
+    // SÉLECTEURS MINIMAUX (PERM-03.3) — jamais de solde ni de donnée juridique
+    // ============================================================
+
+    /** Accounts usable for one operation: id, libellé, type, compatible methods. `operation` = PAIEMENT_FACTURE | PROVISION | DEPENSE_DOSSIER | FRAIS_OUVERTURE_DOSSIER. */
+    @Get('comptes/selection')
+    @Header('Cache-Control', 'private, no-store')
+    selectAccounts(@CurrentUser() user: CurrentUserPayload, @Query('operation') operation?: string, @Query('moyen') moyen?: string) {
+        return this.financeService.selectAccounts(user.id, operation, moyen);
+    }
+
+    /** Dossiers usable for one financial action: id, reference, clientNom. `action` = FACTURE | PAIEMENT | PROVISION | DEPENSE. */
+    @Get('dossiers/selection')
+    @Header('Cache-Control', 'private, no-store')
+    selectDossiers(@CurrentUser() user: CurrentUserPayload, @Query('action') action?: string, @Query('q') q?: string, @Query('limit') limit?: string) {
+        return this.financeService.selectDossiers(user.id, action, q, limit);
     }
 
     // ============================================================
@@ -121,6 +139,7 @@ export class FinanceController {
     ) {
         return this.financeService.getDashboard(
             user.role,
+            user.id,
         );
     }
 
@@ -136,6 +155,7 @@ export class FinanceController {
     ) {
         return this.financeService.findCaisses(
             user.role,
+            user.id,
         );
     }
 
@@ -155,6 +175,7 @@ export class FinanceController {
             user.role,
             undefined,
             { movementsLimit: 10 },
+            user.id,
         );
     }
 
@@ -274,13 +295,14 @@ export class FinanceController {
                 statut: statut as 'EN_VIGUEUR' | 'ANNULE' | 'CONTRE_PASSATION' | undefined,
                 page: { limit, cursor },
             },
+            user.id,
         );
     }
 
     @Get('comptes-depenses')
     @Header('Cache-Control', 'private, no-store')
     listDossierExpenseAccounts(@CurrentUser() user: CurrentUserPayload) {
-        return this.financeService.listDossierExpenseAccounts(user.role);
+        return this.financeService.listDossierExpenseAccounts(user.role, user.id);
     }
 
     @Post('dossiers/:dossierId/depenses')
@@ -370,6 +392,7 @@ export class FinanceController {
         return this.financeAttachmentsService.findAll(
             mouvementId,
             user.role,
+            user.id,
         );
     }
 

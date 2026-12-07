@@ -15,22 +15,23 @@ import { randomUUID } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
 import { InvitationAuthorizationService } from '../src/modules/auth/invitations/invitation-authorization.service';
 import { FacturesService } from '../src/modules/factures/factures.service';
 import { ProvisionsService } from '../src/modules/provisions/provisions.service';
 import { DossiersService } from '../src/modules/dossiers/dossiers.service';
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions, financePermissions);
-const factures = new FacturesService(prisma, activityLog);
-const provisions = new ProvisionsService(prisma, financePermissions, cancellationPermissions);
-const dossiers = new DossiersService(prisma, activityLog, financePermissions);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, cancellationPermissions, authzFor(prisma));
+const dossiers = new DossiersService(prisma, activityLog, authzFor(prisma));
 
 const u = { comptable: '', principal: '' };
 let clientId = '', bank = '';
@@ -161,7 +162,7 @@ test('PG — A4 : GET /dossiers/frais-ouverture — décimales exactes, trésore
   const noProof = await newDossier();
   await prisma.fraisOuvertureDossier.create({ data: { dossierId: noProof, montant: '300.00', statut: 'PAYE', datePaiement: new Date('2026-09-01') } });
 
-  const result: any = await dossiers.findFraisOuverture('COMPTABLE' as any);
+  const result: any = await dossiers.findFraisOuverture('COMPTABLE' as any, await acctId());
   const byDossier = (id: string) => result.items.find((item: any) => item.dossier.id === id);
   assert.deepEqual([byDossier(direct.id).reglement, byDossier(direct.id).montantExact, byDossier(direct.id).encaissement.montantExact, byDossier(direct.id).encaissement.devise],
     ['ENCAISSEMENT_DIRECT', '100000.10', '100000.10', 'XOF']);
@@ -195,5 +196,5 @@ test('PG — A4 : GET /dossiers/frais-ouverture — décimales exactes, trésore
   for (const key of ['id', 'montant', 'statut', 'statutAffichage', 'datePaiement', 'createdAt', 'dossier', 'encaissement', 'facture']) assert.ok(key in byDossier(direct.id), key);
   assert.equal(typeof byDossier(direct.id).montant, 'number');
   assert.equal(byDossier(direct.id).encaissement.recu.type, 'FRAIS_OUVERTURE_DOSSIER');
-  await assert.rejects(dossiers.findFraisOuverture('JURISTE' as any), (e: any) => e.getStatus() === 403);
+  await assert.rejects(dossiers.findFraisOuverture('JURISTE' as any, await roleUserId(prisma, 'JURISTE')), (e: any) => e.getStatus() === 403);
 });

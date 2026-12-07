@@ -3,6 +3,7 @@ import { FinancialDataGuard } from '../../common/guards/financial-data.guard';
 import { Controller, Get } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
+import { CurrentUser, CurrentUserPayload } from '../../common/decorators/current-user.decorator';
 import { PaiementsService } from './paiements.service';
 
 @UseGuards(FinancialDataGuard)
@@ -15,7 +16,7 @@ export class PaiementsController {
     ) { }
 
     @Get()
-    findAll() {
-        return this.paiementsService.findAll();
+    findAll(@CurrentUser() user: CurrentUserPayload) {
+        return this.paiementsService.findAll(user.id);
     }
 }

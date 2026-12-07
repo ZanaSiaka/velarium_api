@@ -16,18 +16,18 @@ export class ClientsController {
   constructor(private readonly clientsService: ClientsService) { }
 
   @Get()
-  findAll() {
-    return this.clientsService.findAll();
+  findAll(@CurrentUser() user: CurrentUserPayload) {
+    return this.clientsService.findAll(user.id);
   }
   @UseGuards(FinancialDataGuard)
   @Get(':id/livre-paiements')
   // DEV-08 — filters (dossierId, du, au, type) and backend pagination (limit, offset; 10 by default).
-  getLivrePaiements(@Param('id') id: string, @Query() query: LedgerQuery) {
-    return this.clientsService.getLivrePaiements(id, query);
+  getLivrePaiements(@Param('id') id: string, @Query() query: LedgerQuery, @CurrentUser() user: CurrentUserPayload) {
+    return this.clientsService.getLivrePaiements(id, query, user.id);
   }
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.clientsService.findOne(id);
+  findOne(@Param('id') id: string, @CurrentUser() user: CurrentUserPayload) {
+    return this.clientsService.findOne(id, user.id);
   }
 
   @Post()
@@ -36,7 +36,7 @@ export class ClientsController {
   }
 
   @Patch(':id')
-  update(@Param('id') id: string, @Body() dto: UpdateClientDto) {
-    return this.clientsService.update(id, dto);
+  update(@Param('id') id: string, @Body() dto: UpdateClientDto, @CurrentUser() user: CurrentUserPayload) {
+    return this.clientsService.update(id, dto, user.id);
   }
 }

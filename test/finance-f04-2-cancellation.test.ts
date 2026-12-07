@@ -11,7 +11,7 @@ import { ForbiddenException, ServiceUnavailableException } from '@nestjs/common'
 import { Prisma } from '../generated/prisma/client';
 import { cancellableNature, cancellationBlocks, validCancellationReason, CANCELLATION_REASON_MESSAGE } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
+import { authzFor } from './helpers/authz';
 
 const D = (value: string | number) => new Prisma.Decimal(value);
 const movement = (over: Record<string, unknown> = {}) => ({
@@ -74,8 +74,21 @@ test('Motif : obligatoire, 10 à 500 caractères après suppression des espaces'
 // ---------------------------------------------------------------- permissions (D2)
 type Actor = { active: boolean; role: string } | null;
 function permissionService(actor: Actor, invitations: (id: string) => unknown) {
-  const db: any = { user: { findUnique: async () => actor } };
-  const service = new FinanceCancellationPermissionService(db, new FinancePermissionService(), { capabilities: async (id: string) => invitations(id) } as any);
+  // PERM-03.4 — the central authorization reads the account and the principal authority from the database.
+  const db: any = {
+    user: { findUnique: async () => (actor ? { id: 'u', ...actor } : null) },
+    invitationAuthority: { findUnique: async () => {
+      try {
+        const kind = (invitations('u') as { kind: string }).kind;
+        return { principalUserId: kind === 'PRINCIPAL' ? 'u' : 'autre', principal: { active: true, role: kind === 'PRINCIPAL' && actor ? actor.role : 'AVOCAT' } };
+      } catch (error) {
+        if ((error as { code?: string }).code === 'P2010') throw error; // database error: propagated, never a refusal
+        if (error instanceof ServiceUnavailableException) return { principalUserId: 'u', principal: { active: false, role: 'AVOCAT' } };
+        return { principalUserId: 'autre', principal: { active: true, role: 'AVOCAT' } };
+      }
+    } },
+  };
+  const service = new FinanceCancellationPermissionService(db, authzFor(db));
   return { service, db };
 }
 const principal = () => ({ kind: 'PRINCIPAL' });
@@ -83,11 +96,9 @@ const delegate = () => ({ kind: 'DELEGATE' });
 const forbidden = () => { throw new ForbiddenException('non'); };
 const inoperative = () => { throw new ServiceUnavailableException('autorité inopérante'); };
 
-test('Permission : COMPTABLE actif autorisé, sans consulter AUTH-02', async () => {
-  let called = false;
-  const { service, db } = permissionService({ active: true, role: 'COMPTABLE' }, () => { called = true; return principal(); });
+test('Permission : COMPTABLE actif autorisé (droit global du comptable, indépendant du principal)', async () => {
+  const { service, db } = permissionService({ active: true, role: 'COMPTABLE' }, () => ({ kind: 'NONE' }));
   assert.deepEqual(await service.evaluate('u', db), { allowed: true, reason: null });
-  assert.equal(called, false);
 });
 
 test('Permission : responsable principal AVOCAT autorisé ; AVOCAT ordinaire et délégué refusés', async () => {

@@ -17,7 +17,6 @@ import { BadRequestException, ConflictException, ForbiddenException } from '@nes
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
@@ -31,19 +30,21 @@ import { receiptDisplayFromInvoice } from '../src/common/finance/receipt-display
 import { FinancialDataGuard } from '../src/common/guards/financial-data.guard';
 import { readFileSync } from 'node:fs';
 import { DISPLAY_MENTION } from '../src/modules/factures/facture-display-currency';
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 const PARALLEL = 8;
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions, financePermissions);
-const finance = new FinanceService(prisma, activityLog, financePermissions);
-const factures = new FacturesService(prisma, activityLog, cancellationPermissions);
-const provisions = new ProvisionsService(prisma, financePermissions, cancellationPermissions);
-const dossiers = new DossiersService(prisma, activityLog, financePermissions);
-const recus = new RecusService(prisma);
-const dashboard = new DashboardService(prisma, financePermissions);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const finance = new FinanceService(prisma, activityLog, authzFor(prisma));
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, cancellationPermissions, authzFor(prisma));
+const dossiers = new DossiersService(prisma, activityLog, authzFor(prisma));
+const recus = new RecusService(prisma, authzFor(prisma));
+const dashboard = new DashboardService(prisma, authzFor(prisma));
 
 const u = { comptable: '', principal: '', avocat: '', juriste: '' };
 let clientId = '', bank = '';
@@ -87,9 +88,9 @@ test('PG — reçu de provision sans devise : FCFA uniquement, comportement et r
   const recu = await receiptOf(p.id);
   assert.deepEqual([recu.deviseAffichage, recu.tauxAffichage, recu.tauxAffichageSource, recu.tauxAffichageFactureId], [null, null, null, null]);
   assert.equal(p.mouvementFinance.recuEncaissement.affichage, null);
-  const read: any = await recus.findOne(recu.id);
+  const read: any = await recus.findOne(recu.id, await acctId());
   assert.deepEqual([read.affichage, read.tauxAffichage, read.montantExact], [null, null, '250000.00']);
-  const html = await recus.generatePrintHtml(recu.id);
+  const html = await recus.generatePrintHtml(recu.id, await acctId());
   assert.ok(!/Conversion indicative|Équivalent indicatif/.test(html), 'no equivalent on an FCFA-only receipt');
 });
 
@@ -100,7 +101,7 @@ test('PG — reçu de provision EUR (indépendant) : taux manuel figé, source M
   const block = p.mouvementFinance.recuEncaissement.affichage;
   assert.deepEqual([block.devise, block.taux, block.montantEquivalent, block.mention], ['EUR', '655.957000', '381.12', DISPLAY_MENTION]);
   assert.equal(block.montantEquivalent, new Prisma.Decimal('250000').div('655.957').toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).toFixed(2));
-  const read: any = await recus.findOne(recu.id);
+  const read: any = await recus.findOne(recu.id, await acctId());
   assert.deepEqual([read.affichage.montantEquivalent, read.tauxAffichage, read.montantExact], ['381.12', '655.957000', '250000.00']);
   const log = await prisma.activityLog.findFirstOrThrow({ where: { action: 'PROVISION_ENCAISSEE', entityId: p.id } });
   assert.deepEqual([(log.metadata as any).devise, (log.metadata as any).deviseAffichage, (log.metadata as any).tauxAffichage], ['XOF', 'EUR', '655.957000']);
@@ -112,10 +113,10 @@ test('PG — reçu de provision EUR (indépendant) : taux manuel figé, source M
 
 test('PG — dernier taux utilisé : le taux figé sur un reçu est proposé ensuite (factures et reçus)', async () => {
   await newProvision({ deviseAffichage: 'USD', tauxAffichage: '612.345678' });
-  const latest: any = await factures.derniersTauxAffichage();
+  const latest: any = await factures.derniersTauxAffichage(await acctId());
   assert.equal(latest.USD.taux, '612.345678');
   await factures.create(body(await newDossier(), { deviseAffichage: 'USD', tauxAffichage: '613' }), u.comptable, randomUUID());
-  assert.equal((await factures.derniersTauxAffichage() as any).USD.taux, '613.000000');
+  assert.equal((await factures.derniersTauxAffichage(await acctId()) as any).USD.taux, '613.000000');
 });
 
 test('PG — reçu des frais d’ouverture (création de dossier) : devise facultative, figée, rejeu idempotent', async () => {
@@ -123,7 +124,7 @@ test('PG — reçu des frais d’ouverture (création de dossier) : devise facul
   const created: any = await dossiers.create(dossierDto({ deviseAffichageFraisOuverture: 'USD', tauxAffichageFraisOuverture: '600.5' }), u.comptable, key);
   const recu = await prisma.recuEncaissement.findFirstOrThrow({ where: { dossierId: created.id, type: 'FRAIS_OUVERTURE_DOSSIER' } });
   assert.deepEqual([recu.deviseAffichage, recu.tauxAffichage!.toFixed(6), recu.tauxAffichageSource, recu.montant.toFixed(2)], ['USD', '600.500000', 'MANUEL', '50000.50']);
-  assert.equal((await recus.findOne(recu.id) as any).affichage.montantEquivalent, '83.26');
+  assert.equal((await recus.findOne(recu.id, await acctId()) as any).affichage.montantEquivalent, '83.26');
   const again: any = await dossiers.create(dossierDto({ deviseAffichageFraisOuverture: 'USD', tauxAffichageFraisOuverture: '600.500000' }), u.comptable, key);
   assert.equal(again.id, created.id);
   await assert.rejects(dossiers.create(dossierDto({ deviseAffichageFraisOuverture: 'USD', tauxAffichageFraisOuverture: '601' }), u.comptable, key), ConflictException);
@@ -170,13 +171,13 @@ test('PG — reçu associé à une facture : héritage du taux APPLICABLE à l�
   const inv: any = await factures.create(body(await newDossier(), { deviseAffichage: 'EUR', tauxAffichage: '655.957' }), u.comptable, randomUUID());
   const partial = await issueInvoiceReceipt(inv.id, '500.00');
   assert.deepEqual([partial.deviseAffichage, partial.tauxAffichage!.toFixed(6), partial.tauxAffichageSource, partial.tauxAffichageFactureId], ['EUR', '655.957000', 'FACTURE', inv.id]);
-  const read: any = await recus.findOne(partial.id);
+  const read: any = await recus.findOne(partial.id, await acctId());
   assert.equal(read.affichage.montantEquivalent, '0.76', '500 / 655.957, never the TTC 1 180 (1.80)');
   assert.notEqual(read.affichage.montantEquivalent, inv.affichage.montantTTCEquivalent);
   // Later correction of the invoice: the issued receipt keeps its rate and equivalent.
   await factures.corrigerTauxAffichage(inv.id, { deviseAffichage: 'USD', tauxAffichage: '600', motif: MOTIF } as any, u.comptable, randomUUID());
   await factures.corrigerTauxAffichage(inv.id, { deviseAffichage: null, motif: 'Client réglant en FCFA uniquement' } as any, u.comptable, randomUUID());
-  const after: any = await recus.findOne(partial.id);
+  const after: any = await recus.findOne(partial.id, await acctId());
   assert.deepEqual([after.affichage.devise, after.affichage.taux, after.affichage.montantEquivalent], ['EUR', '655.957000', '0.76']);
   // A receipt issued after the withdrawal inherits "FCFA only"; after a new correction, the new rate.
   const second = await issueInvoiceReceipt(inv.id, '680.00');
@@ -184,7 +185,7 @@ test('PG — reçu associé à une facture : héritage du taux APPLICABLE à l�
   await factures.corrigerTauxAffichage(inv.id, { deviseAffichage: 'USD', tauxAffichage: '601.25', motif: MOTIF } as any, u.comptable, randomUUID());
   const third = await issueInvoiceReceipt(inv.id, '680.00');
   assert.deepEqual([third.deviseAffichage, third.tauxAffichage!.toFixed(6)], ['USD', '601.250000']);
-  assert.equal((await recus.findOne(third.id) as any).affichage.montantEquivalent, '1.13');
+  assert.equal((await recus.findOne(third.id, await acctId()) as any).affichage.montantEquivalent, '1.13');
   assert.deepEqual([(await prisma.recuEncaissement.findUniqueOrThrow({ where: { id: partial.id } })).tauxAffichage!.toFixed(6)], ['655.957000']);
 });
 
@@ -237,7 +238,7 @@ test('PG — annulation d’une provision avec reçu EUR : annulation inchangée
   const p = await newProvision({ deviseAffichage: 'EUR', tauxAffichage: '655.957' });
   await cancellations.cancel({ cible: 'PROVISION', cibleId: p.id, motif: 'Provision saisie sur le mauvais dossier' } as any, u.comptable, randomUUID());
   const recu = await receiptOf(p.id);
-  const read: any = await recus.findOne(recu.id);
+  const read: any = await recus.findOne(recu.id, await acctId());
   assert.equal(read.annule, true);
   assert.match(read.mentionAnnulation, /ANNULÉ/);
   assert.deepEqual([read.affichage.devise, read.affichage.taux, read.affichage.montantEquivalent], ['EUR', '655.957000', '381.12']);
@@ -245,12 +246,13 @@ test('PG — annulation d’une provision avec reçu EUR : annulation inchangée
 
 test('PG — permissions inchangées : garde financière des routes provisions / reçus (juriste refusé, comptable admis) ; frais d’ouverture réservés aux encaisseurs ; correction de facture réservée', async () => {
   // The provision and receipt routes keep FinancialDataGuard (class level), unchanged by DEV-04.6.
-  const guard = new FinancialDataGuard(prisma, financePermissions);
+  const guard = new FinancialDataGuard(authzFor(prisma));
   const context = (id: string) => ({ switchToHttp: () => ({ getRequest: () => ({ user: { id } }), getResponse: () => ({ setHeader() {} }) }) }) as any;
   await assert.rejects(guard.canActivate(context(u.juriste)), ForbiddenException);
   assert.equal(await guard.canActivate(context(u.comptable)), true);
-  for (const file of ['src/modules/provisions/provisions.controller.ts', 'src/modules/recus/recus.controller.ts'])
-    assert.match(readFileSync(file, 'utf8'), /@UseGuards\(FinancialDataGuard\)/, file);
+  assert.match(readFileSync('src/modules/provisions/provisions.controller.ts', 'utf8'), /@UseGuards\(FinancialDataGuard\)/);
+  // PERM-03.3: the receipts controller uses FinancialReceiptGuard (adds SECRETARIAT for its own opening-fee receipt).
+  assert.match(readFileSync('src/modules/recus/recus.controller.ts', 'utf8'), /@UseGuards\(FinancialReceiptGuard\)/);
   // Opening fee: the encashment permission is checked in the service, display currency or not.
   const before = await prisma.dossier.count();
   await assert.rejects(dossiers.create(dossierDto({ deviseAffichageFraisOuverture: 'EUR', tauxAffichageFraisOuverture: '655.957' }), u.juriste, randomUUID()), ForbiddenException);
@@ -264,17 +266,17 @@ test('PG — documents : PDF généré (FCFA seul et EUR), HTML avec équivalent
   const eur = await receiptOf((await newProvision({ deviseAffichage: 'EUR', tauxAffichage: '655.957', montant: 1234567.5 })).id);
   const fcfa = await receiptOf((await newProvision({ montant: 1234567.5 })).id);
   for (const recu of [eur, fcfa]) {
-    const pdf = await recus.generatePdf(recu.id);
+    const pdf = await recus.generatePdf(recu.id, await acctId());
     assert.equal(pdf.buffer.subarray(0, 5).toString(), '%PDF-');
     assert.ok(pdf.buffer.length > 1000);
   }
-  const html = await recus.generatePrintHtml(eur.id);
+  const html = await recus.generatePrintHtml(eur.id, await acctId());
   assert.match(html, /1\u00a0234\u00a0567,50\u00a0FCFA/, 'exact amount, cents kept, no-break spaces');
   assert.ok(!/\u202f/.test(html), 'no narrow no-break space anywhere');
   // 1 234 567,50 / 655,957 = 1 882,0859… → 1 882,09 (Decimal, HALF UP).
   assert.match(html, /Équivalent indicatif : 1\u00a0882,09\u00a0EUR \(1 EUR = 655,957\u00a0FCFA\)/);
   assert.ok(html.includes(DISPLAY_MENTION));
-  const plainHtml = await recus.generatePrintHtml(fcfa.id);
+  const plainHtml = await recus.generatePrintHtml(fcfa.id, await acctId());
   assert.ok(!plainHtml.includes(DISPLAY_MENTION));
 });
 
@@ -282,20 +284,20 @@ test('PG — factures : identité minimale de l’auteur du taux renvoyée par l
   const inv: any = await factures.create(body(await newDossier(), { deviseAffichage: 'EUR', tauxAffichage: '655.957' }), u.principal, randomUUID());
   assert.deepEqual(inv.affichage.fixePar, { id: u.principal, name: 'principal' });
   await factures.corrigerTauxAffichage(inv.id, { deviseAffichage: 'EUR', tauxAffichage: '656', motif: MOTIF } as any, u.comptable, randomUUID());
-  const detail: any = await factures.findOne(inv.id);
+  const detail: any = await factures.findOne(inv.id, await acctId());
   assert.deepEqual(detail.affichage.fixePar, { id: u.comptable, name: 'comptable' });
   assert.deepEqual(Object.keys(detail.tauxAffichagePar).sort(), ['id', 'name']);
-  const listed = (await factures.findAll() as any[]).find(row => row.id === inv.id);
+  const listed = (await factures.findAll(undefined, await acctId()) as any[]).find(row => row.id === inv.id);
   assert.deepEqual(listed.affichage.fixePar, { id: u.comptable, name: 'comptable' });
   assert.equal(detail.affichage.mention, DISPLAY_MENTION);
-  const xof: any = await factures.findOne((await factures.create(body(await newDossier()), u.comptable, randomUUID()) as any).id);
+  const xof: any = await factures.findOne((await factures.create(body(await newDossier()), u.comptable, randomUUID()) as any).id, await acctId());
   assert.deepEqual([xof.affichage, xof.tauxAffichagePar], [null, null]);
 });
 
 test('PG — intégrité financière : tableaux de bord, soldes, comptages et sommes identiques avec ou sans devise d’affichage', async () => {
   const day = new Date().toISOString().slice(0, 10);
   const snapshot = async () => JSON.stringify([
-    (await finance.findCaisse(bank, 'COMPTABLE' as any)).soldeExact,
+    (await finance.findCaisse(bank, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact,
     (await prisma.mouvementFinance.aggregate({ _sum: { montant: true } }))._sum.montant?.toFixed(2),
     (await prisma.recuEncaissement.aggregate({ _sum: { montant: true } }))._sum.montant?.toFixed(2),
     (await prisma.provision.aggregate({ _sum: { montant: true } }))._sum.montant?.toFixed(2),
@@ -308,10 +310,10 @@ test('PG — intégrité financière : tableaux de bord, soldes, comptages et so
   const s2 = JSON.parse(await snapshot());
   const delta = (a: any[], b: any[]) => a.map((v, i) => new Prisma.Decimal(b[i]).minus(v).toFixed(2));
   assert.deepEqual(delta(JSON.parse(s0), s1), delta(s1, s2), 'same deltas with and without a display currency');
-  const dash1: any = await dashboard.getSummary('COMPTABLE' as any, '2026-01-01', day);
-  const fin1 = await finance.getDashboard('COMPTABLE' as any);
+  const dash1: any = await dashboard.getSummary(await acctId(), '2026-01-01', day);
+  const fin1 = await finance.getDashboard('COMPTABLE' as any, await acctId());
   // Display fields read back: dashboards never change because of them.
   await prisma.$executeRaw`SELECT 1`;
-  assert.equal(JSON.stringify(await dashboard.getSummary('COMPTABLE' as any, '2026-01-01', day)), JSON.stringify(dash1));
-  assert.equal(JSON.stringify(await finance.getDashboard('COMPTABLE' as any)), JSON.stringify(fin1));
+  assert.equal(JSON.stringify(await dashboard.getSummary(await acctId(), '2026-01-01', day)), JSON.stringify(dash1));
+  assert.equal(JSON.stringify(await finance.getDashboard('COMPTABLE' as any, await acctId())), JSON.stringify(fin1));
 });

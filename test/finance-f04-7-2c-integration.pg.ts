@@ -51,6 +51,7 @@ import {
   readWithdrawnImputations,
   serializeImputationHistory,
 } from '../src/common/finance/imputation-history';
+import { authzFor } from './helpers/authz';
 import {
   CLIENT_LEDGER_SQL,
   DOSSIER_LEDGER_SQL,
@@ -59,6 +60,8 @@ import {
   readClientLedger,
   TREE_MODELS,
 } from '../src/common/finance/billing-tree-read';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 type Row = Record<string, unknown>;
 type Measured<T> = {
@@ -136,26 +139,13 @@ const prisma = new PrismaClient({ adapter: new PrismaPg(instrumentedPool()) });
 const db = prisma as unknown as PrismaService;
 const activityLog = new ActivityLogService(db);
 const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(
-  db,
-  financePermissions,
-  new InvitationAuthorizationService(db),
-);
-const cancellations = new FinanceCancellationService(
-  db,
-  activityLog,
-  cancellationPermissions,
-  financePermissions,
-);
-const finance = new FinanceService(db, activityLog, financePermissions);
-const factures = new FacturesService(db, activityLog);
-const provisions = new ProvisionsService(
-  db,
-  financePermissions,
-  cancellationPermissions,
-);
-const clients = new ClientsService(db, activityLog);
-const dossiers = new DossiersService(db, activityLog, financePermissions);
+const cancellationPermissions = new FinanceCancellationPermissionService(db, authzFor(db));
+const cancellations = new FinanceCancellationService(db, activityLog, cancellationPermissions);
+const finance = new FinanceService(db, activityLog, authzFor(db));
+const factures = new FacturesService(db, activityLog, authzFor(db));
+const provisions = new ProvisionsService(db, cancellationPermissions, authzFor(db));
+const clients = new ClientsService(db, activityLog, authzFor(db));
+const dossiers = new DossiersService(db, activityLog, authzFor(db));
 
 const ROLES = [
   'COMPTABLE',
@@ -439,13 +429,13 @@ const oracle = async (dossierId: string) =>
 type Montants = Record<string, string | null>;
 const ledgerMontants = async (dossierId: string) =>
   (
-    (await dossiers.getLivrePaiements(dossierId, COMPTABLE)) as unknown as {
+    (await dossiers.getLivrePaiements(dossierId, COMPTABLE, await acctId())) as unknown as {
       consolidation: { montants: Montants };
     }
   ).consolidation.montants;
 const clientMontants = async (client: string) =>
   (
-    (await clients.getLivrePaiements(client)) as unknown as {
+    (await clients.getLivrePaiements(client, {}, u.principal)) as unknown as {
       montants: Montants;
     }
   ).montants;
@@ -551,7 +541,7 @@ test('Oracle ancien arbre : findAll / findOne identiques (texte JSON, ordre des 
     include: BILLING_INVOICE_INCLUDE,
   });
   assert.equal(
-    text(await factures.findAll()),
+    text(await factures.findAll(undefined, await acctId())),
     text(old.map(serializeBillingInvoice)),
   );
   for (const row of old) {
@@ -559,7 +549,7 @@ test('Oracle ancien arbre : findAll / findOne identiques (texte JSON, ordre des 
       await readWithdrawnImputations(prisma, { factureIds: [row.id] })
     ).map(serializeImputationHistory);
     assert.equal(
-      text(await factures.findOne(row.id)),
+      text(await factures.findOne(row.id, await acctId())),
       text({
         ...serializeBillingInvoice(row),
         imputationsProvisionRetirees: history,
@@ -570,8 +560,8 @@ test('Oracle ancien arbre : findAll / findOne identiques (texte JSON, ordre des 
     );
   }
   const listed = json({
-    all: await factures.findAll(),
-    one: await factures.findAll(main.dossier),
+    all: await factures.findAll(undefined, await acctId()),
+    one: await factures.findAll(main.dossier, await acctId()),
   });
   const ofDossier = (listed.all as Row[]).filter(
     (row) => row.dossierId === main.dossier,
@@ -581,12 +571,12 @@ test('Oracle ancien arbre : findAll / findOne identiques (texte JSON, ordre des 
     text(ofDossier),
     'filtre dossierId = sous-liste, même ordre',
   );
-  assert.deepEqual(await factures.findAll('inexistant'), []);
+  assert.deepEqual(await factures.findAll('inexistant', await acctId()), []);
   await assert.rejects(
-    factures.findOne('inexistante'),
+    factures.findOne('inexistante', await acctId()),
     (e: { getStatus: () => number }) => e.getStatus() === 404,
   );
-  const detail = json(await factures.findOne(main.partial));
+  const detail = json(await factures.findOne(main.partial, await acctId()));
   assert.equal(
     (detail.imputationsProvisionRetirees as Row[]).length,
     1,
@@ -625,9 +615,9 @@ test('Oracle anciens livres : client et dossier identiques à l’ancienne lectu
       old.dossiers.map(ledgerOf).join('|'),
       'consolidation identique par dossier',
     );
-    const answer = await measure(() => clients.getLivrePaiements(client));
+    const answer = await measure(() => clients.getLivrePaiements(client, {}, u.principal));
     // DEV-08 — one targeted statement + the withdrawn-imputation history (same snapshot).
-    assert.ok(answer.total >= 1 && answer.total <= 6, `client : ${answer.total} requêtes`);
+    assert.ok(answer.total >= 1 && answer.total <= 9, `client : ${answer.total} requêtes`);
   }
   for (const dossier of await prisma.dossier.findMany({
     select: { id: true },
@@ -636,7 +626,7 @@ test('Oracle anciens livres : client et dossier identiques à l’ancienne lectu
       where: { id: dossier.id },
       include: OLD_DOSSIER_INCLUDE,
     });
-    const fresh = json(await dossiers.getLivrePaiements(dossier.id, COMPTABLE));
+    const fresh = json(await dossiers.getLivrePaiements(dossier.id, COMPTABLE, await acctId()));
     assert.equal(text(fresh.consolidation), ledgerOf(old), dossier.id);
     assert.equal(
       text(fresh.dossier),
@@ -644,11 +634,11 @@ test('Oracle anciens livres : client et dossier identiques à l’ancienne lectu
     );
   }
   await assert.rejects(
-    clients.getLivrePaiements('inexistant'),
+    clients.getLivrePaiements('inexistant', {}, u.principal),
     (e: { getStatus: () => number }) => e.getStatus() === 404,
   );
   await assert.rejects(
-    dossiers.getLivrePaiements('inexistant', COMPTABLE),
+    dossiers.getLivrePaiements('inexistant', COMPTABLE, await acctId()),
     (e: { getStatus: () => number }) => e.getStatus() === 404,
   );
 });
@@ -680,11 +670,11 @@ test('Oracle indépendant (SQL brut) : facturé, règlements, provisions encaiss
 
 test('Requêtes : 1 instruction ciblée par circuit (+ historique des retraits via imputation-history.ts), objectifs respectés, 0 concurrente, indépendant du volume', async () => {
   const runs = async () => ({
-    one: await measure(() => factures.findOne(main.partial)),
-    all: await measure(() => factures.findAll()),
-    client: await measure(() => clients.getLivrePaiements(clientId)),
-    dossier: await measure(() =>
-      dossiers.getLivrePaiements(main.dossier, COMPTABLE),
+    one: await measure(async () => factures.findOne(main.partial, await acctId())),
+    all: await measure(async () => factures.findAll(undefined, await acctId())),
+    client: await measure(() => clients.getLivrePaiements(clientId, {}, u.principal)),
+    dossier: await measure(async () =>
+      dossiers.getLivrePaiements(main.dossier, COMPTABLE, await acctId()),
     ),
   });
   const small = await runs();
@@ -698,10 +688,11 @@ test('Requêtes : 1 instruction ciblée par circuit (+ historique des retraits v
     // Target statement counts (F04.7.2c) and composition: ONE targeted statement (WITH "inv" / "dos") and,
     // for the detail and the dossier ledger, the Prisma reads of the withdrawn-imputation history only.
     const targets: Record<string, number> = {
-      one: 10,
-      all: 10,
-      client: 15,
-      dossier: 12,
+      // PERM-03.4: +1 statement each — the actor (role, activity, principal) is read from the database on every call.
+      one: 11,
+      all: 11,
+      client: 18,
+      dossier: 13,
     };
     const withHistory = new Set(['one', 'dossier', 'client']);
     for (const [name, m] of Object.entries(run)) {
@@ -723,15 +714,16 @@ test('Requêtes : 1 instruction ciblée par circuit (+ historique des retraits v
       assert.equal(displayRates.length, name === 'one' ? 1 : 0, `${label} ${name} : historique des taux d’affichage`);
       const others = m.texts.filter((t) => !targeted.includes(t) && !displayRates.includes(t));
       if (!withHistory.has(name))
-        assert.deepEqual(others, [], `${label} ${name}`);
+        // PERM-03.4: nothing but the actor / authorization statements (User, InvitationAuthority, dossier scope) besides the targeted one.
+        assert.ok(others.every((t) => /"public"\."(User|InvitationAuthority|Dossier|DossierCollaborateur)"/.test(t)), `${label} ${name} : ${others.length} autres`);
       else {
         assert.ok(
-          others.length <= 5,
+          others.length <= 9, // PERM-03.2/03.4 : + lecture de l’acteur, du principal et de la portée financière du dossier
           `${label} ${name} : historique ${others.length}`,
         );
         assert.ok(
           others.every((t) =>
-            /"public"\."(ImputationProvision|Facture|Provision|User)"/.test(t),
+            /"public"\."(ImputationProvision|Facture|Provision|User|InvitationAuthority|Dossier|DossierCollaborateur)"/.test(t),
           ),
           `${label} ${name} : historique uniquement`,
         );
@@ -759,22 +751,28 @@ test('Requêtes : 1 instruction ciblée par circuit (+ historique des retraits v
 });
 
 test('Permissions : refus du livre dossier sans aucune requête ; garde financière inchangée sur factures et livre client', async () => {
+  // PERM-03.4: the decision is the central authorization's (actor read from the database): principal/accountant read the
+  // ledger; a profile without finance right, or an unassigned lawyer, never gets it (403 or 404) and reads no financial table.
   for (const role of ROLES) {
-    const allowed = financePermissions.canViewFinance(role);
-    const m = await measure(() =>
-      dossiers.getLivrePaiements(main.dossier, role).then(
+    const allowed = role === 'COMPTABLE' || role === 'AVOCAT';
+    const roleUser = role === 'AVOCAT' ? u.principal : await roleUserId(prisma, role);
+    const m = await measure(async () =>
+      dossiers.getLivrePaiements(main.dossier, role, roleUser).then(
         () => 'ok',
         (e: { getStatus: () => number }) => e.getStatus(),
       ),
     );
     if (allowed) assert.equal(m.result, 'ok', role);
-    else assert.deepEqual([m.result, m.total], [403, 0], role);
+    else {
+      assert.ok([403, 404].includes(m.result as number), `${role} : ${String(m.result)}`);
+      assert.equal(m.texts.filter((t) => /"Paiement"|"Facture"|"Provision"|"MouvementFinance"/.test(t) && !/"Dossier"/.test(t)).length, 0, `${role} : aucune lecture financière`);
+    }
   }
   assert.equal(
     await dossiers
       .getLivrePaiements(main.dossier, undefined)
       .catch((e: { getStatus: () => number }) => e.getStatus()),
-    403,
+    401,
   );
   const guards = (target: object) =>
     (Reflect.getMetadata('__guards__', target) as unknown[] | undefined) ?? [];
@@ -791,7 +789,7 @@ test('Permissions : refus du livre dossier sans aucune requête ; garde financi�
     ).includes(FinancialDataGuard),
     'garde sur le livre client',
   );
-  const guard = new FinancialDataGuard(db, financePermissions);
+  const guard = new FinancialDataGuard(authzFor(db));
   for (const role of ROLES) {
     const user = await prisma.user.create({
       data: {
@@ -900,7 +898,7 @@ test('Double comptage et précision : règlement, provision, imputation, retrait
       montant: '999999999999.99',
     },
   });
-  const detail = json(await factures.findOne(big.id));
+  const detail = json(await factures.findOne(big.id, await acctId()));
   assert.equal(detail.montantTTCExact, '999999999999.99');
   assert.equal((detail.lignes as Row[])[0].montantExact, '999999999999.99');
 });
@@ -918,8 +916,8 @@ test('Écritures concurrentes : chaque lecture est cohérente (une instruction =
   const reads = Array.from({ length: 10 }, async (_, index) => {
     await pause(index * 30);
     return {
-      detail: json(await factures.findOne(target)),
-      ledger: json(await dossiers.getLivrePaiements(dossier, COMPTABLE)),
+      detail: json(await factures.findOne(target, await acctId())),
+      ledger: json(await dossiers.getLivrePaiements(dossier, COMPTABLE, await acctId())),
     };
   });
   const [results] = await Promise.all([Promise.all(reads), writer]);

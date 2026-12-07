@@ -2,12 +2,15 @@ import {
   Body,
   Controller,
   Delete,
+  BadRequestException,
   ForbiddenException,
   Get,
+  Header,
   HttpCode,
   Param,
   Patch,
   Post,
+  Query,
 } from '@nestjs/common';
 
 import {
@@ -25,6 +28,8 @@ import { Role } from '../../../generated/prisma/client';
 import { UsersService } from './users.service';
 import { UserPiecesService } from './user-pieces.service';
 import { UserAdministrationService } from './user-administration.service';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { PERMISSIONS } from '../../common/authorization/permissions';
 
 import { UpdateUserDto } from './dto/update-user.dto';
 import { UpdateUserProfileDto } from './dto/update-user-profile.dto';
@@ -40,23 +45,37 @@ export class UsersController {
     private readonly usersService: UsersService,
     private readonly userPiecesService: UserPiecesService,
     private readonly userAdministration: UserAdministrationService,
+    private readonly authorization: AuthorizationService,
   ) { }
 
+  // PERM-03.4 — no @Roles on these routes: the decision (principal, lawyers, secretariat for the directory; principal for the
+  // administrative list; principal or the person concerned for a file) is taken by the services from the database.
   @Get()
-  findAll() {
-    return this.usersService.findAllForSelect();
+  @Header('Cache-Control', 'private, no-store')
+  findAll(@CurrentUser() actor: CurrentUserPayload) {
+    return this.usersService.directory(actor.id);
   }
 
-  @Roles(Role.AVOCAT)
+  // PERM-05.1 — contextual selectors (id, name, role of active accounts), each tied to the permission of the action it serves.
+  @Get('selection')
+  @Header('Cache-Control', 'private, no-store')
+  selection(@CurrentUser() actor: CurrentUserPayload, @Query('purpose') purpose: string, @Query('dossierId') dossierId?: string) {
+    // PERM-05.2 — a supplied but malformed dossierId (repeated, empty, oversized) is refused: ignoring it would silently
+    // answer the selector WITHOUT dossier, decided on another permission.
+    if (dossierId !== undefined && (typeof dossierId !== 'string' || !dossierId || dossierId.length > 64)) throw new BadRequestException('Dossier invalide.');
+    return this.usersService.selection(actor.id, typeof purpose === 'string' ? purpose : '', dossierId);
+  }
+
   @Get('admin')
-  findAllAdmin() {
-    return this.usersService.findAllAdmin();
+  @Header('Cache-Control', 'private, no-store')
+  findAllAdmin(@CurrentUser() actor: CurrentUserPayload) {
+    return this.usersService.findAllAdmin(actor.id);
   }
 
-  @Roles(Role.AVOCAT)
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.usersService.findOne(id);
+  @Header('Cache-Control', 'private, no-store')
+  findOne(@CurrentUser() actor: CurrentUserPayload, @Param('id') id: string) {
+    return this.usersService.findOne(actor.id, id);
   }
 
   // AUTH-02.3.4 — direct account creation is CLOSED. The route is kept (explicit 403, body never
@@ -71,24 +90,24 @@ export class UsersController {
   }
 
   // DEPRECATED (AUTH-02.3.4): name only; role/active are refused with an explicit 403.
-  @Roles(Role.AVOCAT)
   @Patch(':id')
   @ApiOperation({ deprecated: true, summary: 'Obsolète : utiliser PATCH /users/:id/profile.' })
   update(
+    @CurrentUser() actor: CurrentUserPayload,
     @Param('id') id: string,
     @Body() dto: UpdateUserDto,
   ) {
-    return this.usersService.update(id, dto);
+    return this.usersService.update(actor.id, id, dto);
   }
 
-  // Profile only (name). Same audience as the legacy route (AVOCAT), no sensitive field accepted.
-  @Roles(Role.AVOCAT)
+  // Profile only (name): everybody edits his OWN profile, the principal edits anybody's. No sensitive field accepted.
   @Patch(':id/profile')
   updateProfile(
+    @CurrentUser() actor: CurrentUserPayload,
     @Param('id') id: string,
     @Body() dto: UpdateUserProfileDto,
   ) {
-    return this.usersService.updateProfile(id, dto);
+    return this.usersService.updateProfile(actor.id, id, dto);
   }
 
   // Sensitive operations: @Roles is only a first filter; the PRINCIPAL authority recorded in
@@ -125,60 +144,48 @@ export class UsersController {
   }
 
   // ============================================================
-  // PIÈCES ADMINISTRATIVES
+  // PIÈCES ADMINISTRATIVES (PERM-03.1)
+  // Pas de @Roles : le droit (principal = toutes ; chacun = les siennes) est décidé par le service à partir de la base.
   // ============================================================
 
-  @Roles(Role.AVOCAT)
   @Post(':id/pieces/presign')
   presignPieceUpload(
+    @CurrentUser() actor: CurrentUserPayload,
     @Param('id') id: string,
     @Body() dto: PresignUserPieceDto,
   ) {
-    return this.userPiecesService.presignUpload(
-      id,
-      dto,
-    );
+    return this.userPiecesService.presignUpload(actor.id, id, dto);
   }
 
-  @Roles(Role.AVOCAT)
   @Post(':id/pieces')
   createPiece(
+    @CurrentUser() actor: CurrentUserPayload,
     @Param('id') id: string,
     @Body() dto: CreateUserPieceDto,
   ) {
-    return this.userPiecesService.create(
-      id,
-      dto,
-    );
+    return this.userPiecesService.create(actor.id, id, dto);
   }
 
-  @Roles(Role.AVOCAT)
   @Get(':id/pieces')
-  findPieces(@Param('id') id: string) {
-    return this.userPiecesService.findAll(id);
+  findPieces(@CurrentUser() actor: CurrentUserPayload, @Param('id') id: string) {
+    return this.userPiecesService.findAll(actor.id, id);
   }
 
-  @Roles(Role.AVOCAT)
   @Get(':id/pieces/:pieceId/download')
   downloadPiece(
+    @CurrentUser() actor: CurrentUserPayload,
     @Param('id') id: string,
     @Param('pieceId') pieceId: string,
   ) {
-    return this.userPiecesService.getDownloadUrl(
-      id,
-      pieceId,
-    );
+    return this.userPiecesService.getDownloadUrl(actor.id, id, pieceId);
   }
 
-  @Roles(Role.AVOCAT)
   @Delete(':id/pieces/:pieceId')
   deletePiece(
+    @CurrentUser() actor: CurrentUserPayload,
     @Param('id') id: string,
     @Param('pieceId') pieceId: string,
   ) {
-    return this.userPiecesService.remove(
-      id,
-      pieceId,
-    );
+    return this.userPiecesService.remove(actor.id, id, pieceId);
   }
 }

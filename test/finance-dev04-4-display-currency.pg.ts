@@ -17,22 +17,22 @@ import { BadRequestException, ConflictException, ForbiddenException } from '@nes
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
 import { InvitationAuthorizationService } from '../src/modules/auth/invitations/invitation-authorization.service';
 import { FacturesService } from '../src/modules/factures/factures.service';
 import { DashboardService } from '../src/modules/dashboard/dashboard.service';
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 const PARALLEL = 8;
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const permissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const factures = new FacturesService(prisma, activityLog, permissions);
-const facturesSansPermission = new FacturesService(prisma, activityLog);
-const finance = new FinanceService(prisma, activityLog, financePermissions);
-const dashboard = new DashboardService(prisma, financePermissions);
+const permissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const finance = new FinanceService(prisma, activityLog, authzFor(prisma));
+const dashboard = new DashboardService(prisma, authzFor(prisma));
 
 const u = { comptable: '', principal: '', avocat: '', delegue: '', juriste: '' };
 let clientId = '', bank = '';
@@ -61,7 +61,7 @@ const withRetry = async <T>(run: (key: string) => Promise<T>, key: string = rand
 const statusOf = (r: PromiseSettledResult<unknown>) => (r.status === 'fulfilled' ? 200 : (r.reason?.getStatus?.() ?? r.reason?.code ?? 'ERR'));
 /** Every accounting fact of an invoice that display currency must never touch. */
 const accounting = async (id: string) => {
-  const row: any = await factures.findOne(id);
+  const row: any = await factures.findOne(id, await acctId());
   return JSON.stringify([row.numero, row.statut, row.montantHTExact, row.montantTVAExact, row.montantTTCExact, row.tauxTVA, row.montants,
     row.paiements.map((p: any) => [p.id, p.montantExact, p.annule]), row.imputationsProvision.length, row.dateEcheance, row.dossierId, row.clientId]);
 };
@@ -80,8 +80,15 @@ before(async () => {
 });
 after(async () => { await prisma.$disconnect(); });
 
+// PERM-05.1 — "ActivityLog" is append-only (trigger). These tests simulate pre-DEV-04.4 rows, which is a deliberate, reviewed
+// maintenance operation: the mutation trigger is disabled for the duration of the statement only (never in application code).
+async function maintainJournal(work: () => PromiseLike<unknown>) {
+  await prisma.$executeRawUnsafe('ALTER TABLE "ActivityLog" DISABLE TRIGGER activity_log_no_mutation');
+  try { await work(); } finally { await prisma.$executeRawUnsafe('ALTER TABLE "ActivityLog" ENABLE TRIGGER activity_log_no_mutation'); }
+}
+
 test('PG — dernier taux : aucun avant toute saisie', async () => {
-  const latest: any = await factures.derniersTauxAffichage();
+  const latest: any = await factures.derniersTauxAffichage(await acctId());
   assert.deepEqual([latest.indicatif, latest.deviseComptable, latest.EUR, latest.USD], [true, 'XOF', null, null]);
 });
 
@@ -90,11 +97,11 @@ test('PG — XOF seul : rétrocompatible, colonnes nulles, aucun bloc d’affich
   const row = await raw(inv.id);
   assert.deepEqual([row.deviseAffichage, row.tauxAffichage, row.tauxAffichageAt, row.tauxAffichageParId], [null, null, null, null]);
   assert.deepEqual([inv.affichage, inv.tauxAffichage, inv.montantTTCExact], [null, null, '1180.00']);
-  const detail: any = await factures.findOne(inv.id);
+  const detail: any = await factures.findOne(inv.id, await acctId());
   assert.deepEqual([detail.affichage, detail.correctionsTauxAffichage], [null, []]);
   const log = await prisma.activityLog.findFirstOrThrow({ where: { action: 'FACTURE_CREEE', entityId: inv.id } });
   assert.deepEqual([(log.metadata as any).devise, (log.metadata as any).deviseAffichage, (log.metadata as any).tauxAffichage], ['XOF', null, null]);
-  const list: any[] = await factures.findAll();
+  const list: any[] = await factures.findAll(undefined, await acctId());
   assert.equal(list.find(item => item.id === inv.id).affichage, null);
 });
 
@@ -114,29 +121,29 @@ test('PG — EUR et USD : stockage exact, date et auteur, équivalent arrondi, m
     assert.deepEqual([eur[key], usd[key]], [xof[key], xof[key]], `${key} identique en XOF`);
   const log = await prisma.activityLog.findFirstOrThrow({ where: { action: 'FACTURE_CREEE', entityId: eur.id } });
   assert.deepEqual([(log.metadata as any).devise, (log.metadata as any).deviseAffichage, (log.metadata as any).tauxAffichage], ['XOF', 'EUR', '655.957000']);
-  const preview: any = await factures.preview(body(await newDossier(), { deviseAffichage: 'USD', tauxAffichage: '600.123456' }));
+  const preview: any = await factures.preview(body(await newDossier(), { deviseAffichage: 'USD', tauxAffichage: '600.123456' }), await acctId());
   assert.deepEqual([preview.montantTTC, preview.affichage.devise, preview.affichage.taux, preview.affichage.montantTTCEquivalent], ['1180.00', 'USD', '600.123456', '1.97']);
-  assert.equal((await factures.preview(body(await newDossier()))).affichage, null);
+  assert.equal((await factures.preview(body(await newDossier()), await acctId())).affichage, null);
 });
 
 test('PG — dernier taux en vigueur : le plus récemment fixé (création ou correction), quel que soit l’auteur', async () => {
   await create({ deviseAffichage: 'EUR', tauxAffichage: '655.000001' });
-  let latest: any = await factures.derniersTauxAffichage();
+  let latest: any = await factures.derniersTauxAffichage(await acctId());
   assert.equal(latest.EUR.taux, '655.000001');
   const usd = await create({ deviseAffichage: 'USD', tauxAffichage: '601' }, randomUUID(), u.principal);
-  latest = await factures.derniersTauxAffichage();
+  latest = await factures.derniersTauxAffichage(await acctId());
   assert.deepEqual([latest.EUR.taux, latest.USD.taux], ['655.000001', '601.000000']);
   // A correction by another author is the new last rate.
   await correct(usd.id, { deviseAffichage: 'USD', tauxAffichage: '602.5' }, u.comptable);
-  assert.equal((await factures.derniersTauxAffichage() as any).USD.taux, '602.500000');
+  assert.equal((await factures.derniersTauxAffichage(await acctId()) as any).USD.taux, '602.500000');
   // Withdrawing the display currency of the last invoice never brings back an older rate: the last FIXED rate stays.
   const eur = await create({ deviseAffichage: 'EUR', tauxAffichage: '657' });
   await correct(eur.id, { deviseAffichage: null });
-  assert.equal((await factures.derniersTauxAffichage() as any).EUR.taux, '657.000000');
+  assert.equal((await factures.derniersTauxAffichage(await acctId()) as any).EUR.taux, '657.000000');
   // It is only proposed: a new invoice may use another rate.
   const other = await create({ deviseAffichage: 'EUR', tauxAffichage: '650' });
   assert.equal(other.affichage.taux, '650.000000');
-  assert.equal((await factures.derniersTauxAffichage() as any).EUR.taux, '650.000000');
+  assert.equal((await factures.derniersTauxAffichage(await acctId()) as any).EUR.taux, '650.000000');
 });
 
 test('PG — taux et couples invalides refusés (service) et contraintes SQL en dernier rempart', async () => {
@@ -168,7 +175,7 @@ test('PG — idempotence de la création : rejeu identique sans doublon, donnée
   // A pre-DEV-04.4 invoice (no display keys in its audit entry) replays as "XOF only".
   const oldKey = randomUUID(), oldDossier = await newDossier();
   const old: any = await factures.create(body(oldDossier), u.comptable, oldKey);
-  await prisma.$executeRaw`UPDATE "ActivityLog" SET metadata = metadata - 'deviseAffichage' - 'tauxAffichage' WHERE "entityId" = ${old.id} AND action = 'FACTURE_CREEE'`;
+  await maintainJournal(() => prisma.$executeRaw`UPDATE "ActivityLog" SET metadata = metadata - 'deviseAffichage' - 'tauxAffichage' WHERE "entityId" = ${old.id} AND action = 'FACTURE_CREEE'`);
   assert.equal((await factures.create(body(oldDossier), u.comptable, oldKey) as any).id, old.id);
 });
 
@@ -176,7 +183,7 @@ test('PG — corrections : taux, ajout, retrait ; ancienne et nouvelle valeur, m
   const inv = await create({ deviseAffichage: 'EUR', tauxAffichage: '655.957' });
   await factures.addPaiement(inv.id, { montant: 500, caisseId: bank, moyenPaiement: 'VIREMENT', datePaiement: '2026-11-20' } as any, u.comptable, randomUUID());
   const facts = await accounting(inv.id);
-  const bankBefore = (await finance.findCaisse(bank, 'COMPTABLE' as any)).soldeExact;
+  const bankBefore = (await finance.findCaisse(bank, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact;
   const t0 = Date.now();
   const a: any = await correct(inv.id, { deviseAffichage: 'EUR', tauxAffichage: '656.5' }, u.comptable);
   assert.deepEqual([a.affichage.taux, a.affichage.fixeParId, a.affichage.montantTTCEquivalent], ['656.500000', u.comptable, '1.80']);
@@ -199,7 +206,7 @@ test('PG — corrections : taux, ajout, retrait ; ancienne et nouvelle valeur, m
   assert.deepEqual(logs.map(l => (l.metadata as any).operation), ['CORRECTION', 'CORRECTION', 'RETRAIT', 'AJOUT']);
   assert.deepEqual([(logs[1].metadata as any).ancienTaux, (logs[1].metadata as any).nouveauTaux, (logs[1].metadata as any).correctionId], ['656.500000', '590.000000', history[1].id]);
   assert.equal(await accounting(inv.id), facts, 'statut, montants, paiements, soldes inchangés');
-  assert.equal((await finance.findCaisse(bank, 'COMPTABLE' as any)).soldeExact, bankBefore);
+  assert.equal((await finance.findCaisse(bank, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact, bankBefore);
   // Adding a display currency to an XOF-only invoice.
   const xof = await create();
   const added: any = await correct(xof.id, { deviseAffichage: 'USD', tauxAffichage: '600' });
@@ -223,9 +230,8 @@ test('PG — permissions : COMPTABLE et responsable principal autorisés ; avoca
   const inv = await create({ deviseAffichage: 'EUR', tauxAffichage: '655.957' });
   for (const actor of [u.avocat, u.delegue, u.juriste])
     await assert.rejects(correct(inv.id, { deviseAffichage: 'EUR', tauxAffichage: '656' }, actor), ForbiddenException);
-  await assert.rejects(correct(inv.id, { deviseAffichage: 'EUR', tauxAffichage: '656' }, u.comptable, randomUUID(), facturesSansPermission), ForbiddenException);
   await prisma.user.update({ where: { id: u.juriste }, data: { active: false } });
-  await assert.rejects(correct(inv.id, { deviseAffichage: 'EUR', tauxAffichage: '656' }, u.juriste), ForbiddenException);
+  await assert.rejects(correct(inv.id, { deviseAffichage: 'EUR', tauxAffichage: '656' }, u.juriste), (e: any) => e?.getStatus?.() === 401); // inactive account: refused before any permission is read
   await prisma.user.update({ where: { id: u.juriste }, data: { active: true } });
   assert.equal(await prisma.factureCorrectionTauxAffichage.count({ where: { factureId: inv.id } }), 0);
   assert.equal((await raw(inv.id)).tauxAffichage!.toFixed(6), '655.957000');
@@ -291,7 +297,7 @@ test('PG — concurrence : corrections parallèles sérialisées, historique cha
     withRetry(key => correct(inv.id, { deviseAffichage: 'USD', tauxAffichage: '612' }, u.comptable, key)),
   ]);
   assert.deepEqual(ops.map(statusOf), [200, 200, 200]);
-  const detail: any = await factures.findOne(inv.id);
+  const detail: any = await factures.findOne(inv.id, await acctId());
   assert.deepEqual([detail.montants.totalRegle, detail.montants.solde, detail.montantTTCExact], ['280.00', '900.00', '1180.00']);
 });
 
@@ -319,8 +325,8 @@ test('PG — intégrité financière globale : tableaux de bord et soldes identi
   const inv = await create({ deviseAffichage: 'EUR', tauxAffichage: '655.957' });
   await factures.addPaiement(inv.id, { montant: 300, caisseId: bank, moyenPaiement: 'VIREMENT', datePaiement: '2026-11-23' } as any, u.comptable, randomUUID());
   const day = new Date().toISOString().slice(0, 10);
-  const snapshot = async () => JSON.stringify([await finance.getDashboard('COMPTABLE' as any), await dashboard.getSummary('COMPTABLE' as any, '2026-01-01', day),
-    (await finance.findCaisse(bank, 'COMPTABLE' as any)).soldeExact, await prisma.mouvementFinance.count(), await prisma.paiement.count(), await prisma.provision.count(),
+  const snapshot = async () => JSON.stringify([await finance.getDashboard('COMPTABLE' as any, await acctId()), await dashboard.getSummary(await acctId(), '2026-01-01', day),
+    (await finance.findCaisse(bank, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact, await prisma.mouvementFinance.count(), await prisma.paiement.count(), await prisma.provision.count(),
     (await prisma.facture.aggregate({ _sum: { montantTTC: true } }))._sum.montantTTC?.toFixed(2)]);
   const s0 = await snapshot();
   await correct(inv.id, { deviseAffichage: 'USD', tauxAffichage: '605' });
@@ -415,7 +421,7 @@ test('DEV-04.4a — anciennes preuves d’idempotence : factures antérieures (j
   // Invoice created before DEV-04.4: its FACTURE_CREEE entry has no display keys.
   const oldKey = randomUUID(), oldDossier = await newDossier();
   const old: any = await factures.create(body(oldDossier), u.comptable, oldKey);
-  await prisma.$executeRaw`UPDATE "ActivityLog" SET metadata = metadata - 'deviseAffichage' - 'tauxAffichage' WHERE "entityId" = ${old.id} AND action = 'FACTURE_CREEE'`;
+  await maintainJournal(() => prisma.$executeRaw`UPDATE "ActivityLog" SET metadata = metadata - 'deviseAffichage' - 'tauxAffichage' WHERE "entityId" = ${old.id} AND action = 'FACTURE_CREEE'`);
   // A display currency ADDED later by correction does not turn the replay of the original (XOF) request into a conflict.
   await correct(old.id, { deviseAffichage: 'EUR', tauxAffichage: '655.957' });
   const created = await prisma.facture.count();
@@ -425,7 +431,7 @@ test('DEV-04.4a — anciennes preuves d’idempotence : factures antérieures (j
   // Entry without any metadata (older format): read as "XOF only".
   const k2 = randomUUID(), d2 = await newDossier();
   const older: any = await factures.create(body(d2), u.comptable, k2);
-  await prisma.$executeRaw`UPDATE "ActivityLog" SET metadata = NULL WHERE "entityId" = ${older.id} AND action = 'FACTURE_CREEE'`;
+  await maintainJournal(() => prisma.$executeRaw`UPDATE "ActivityLog" SET metadata = NULL WHERE "entityId" = ${older.id} AND action = 'FACTURE_CREEE'`);
   assert.equal((await factures.create(body(d2), u.comptable, k2) as any).id, older.id);
   assert.equal(await prisma.facture.count(), created + 1, 'seule la facture « older » a été créée');
   // Scopes stay disjoint: the same UUID used for an invoice, a payment and a correction gives distinct ids, no collision.

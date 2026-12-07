@@ -1,27 +1,42 @@
 import { DOSSIER_REFERENCE_SELECT } from '../../common/dossier-projections';
 import { BILLING_CASH_INCLUDE, isCancelledCash, paymentCancellation } from '../../common/finance/billing';
 import {
+    ForbiddenException,
     Injectable,
+    Optional,
 } from '@nestjs/common';
 
 import {
     PrismaService,
 } from '../../prisma/prisma.service';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { PERMISSIONS } from '../../common/authorization/permissions';
 
 @Injectable()
 export class PaiementsService {
     constructor(
         private readonly prisma:
             PrismaService,
+        // PERM-03.4 — central authorization is MANDATORY (fail-closed).
+        private readonly authorization: AuthorizationService,
     ) { }
 
-    async findAll() {
+    async findAll(userId?: string) {
+        // PERM-03.3 — principal / accountant: every payment and provision; ordinary lawyer: those of his ASSIGNED dossiers only,
+        // and the account is reduced to what identifies it (no institution, account number or holder).
+        const actor = await this.authorization.actor(userId);
+        if (!this.authorization.holds(actor, PERMISSIONS.INVOICE_READ)) throw new ForbiddenException('Action non autorisée.');
+        const allowed: string[] | null = await this.authorization.financeDossierIds(actor, PERMISSIONS.INVOICE_READ);
+        const restricted = allowed !== null;
+        const account = <T extends { id: string; nom: string; type: unknown } | null>(value: T) =>
+            !restricted || !value ? value : ({ id: value.id, nom: value.nom, type: value.type } as T);
         const [
             paiements,
             provisions,
         ] =
             await Promise.all([
                 this.prisma.paiement.findMany({
+                    where: allowed ? { facture: { dossierId: { in: allowed } } } : undefined,
                     orderBy: {
                         datePaiement:
                             'desc',
@@ -71,6 +86,7 @@ export class PaiementsService {
                 }),
 
                 this.prisma.provision.findMany({
+                    where: allowed ? { dossierId: { in: allowed } } : undefined,
                     orderBy: {
                         datePaiement:
                             'desc',
@@ -191,9 +207,9 @@ export class PaiementsService {
                                         .reference,
 
                                 compte:
-                                    paiement
+                                    account(paiement
                                         .mouvementFinance
-                                        .caisse,
+                                        .caisse),
                             }
                             : null,
 
@@ -283,9 +299,9 @@ export class PaiementsService {
                                         .reference,
 
                                 compte:
-                                    provision
+                                    account(provision
                                         .mouvementFinance
-                                        .caisse,
+                                        .caisse),
                             }
                             : null,
                 }),

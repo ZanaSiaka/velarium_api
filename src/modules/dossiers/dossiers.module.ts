@@ -1,3 +1,4 @@
+import { AuthorizationModule } from '../../common/authorization/authorization.module';
 import { Module } from '@nestjs/common';
 
 import { PrismaModule } from '../../prisma/prisma.module';
@@ -6,11 +7,10 @@ import { DossiersService } from './dossiers.service';
 import { DossiersController } from './dossiers.controller';
 import { NotificationsModule } from '../notifications/notifications.module';
 
-import { FinancePermissionService } from '../finance/finance-permission.service';
 
 @Module({
-  imports: [PrismaModule, ActivityLogModule, NotificationsModule],
+  imports: [PrismaModule, ActivityLogModule, NotificationsModule, AuthorizationModule],
   controllers: [DossiersController],
-  providers: [DossiersService, FinancePermissionService],
+  providers: [DossiersService],
 })
 export class DossiersModule {}

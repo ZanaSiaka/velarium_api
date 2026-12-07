@@ -13,6 +13,15 @@ export class DashboardController {
     private readonly dashboardService: DashboardService,
   ) { }
 
+  @Get('flux-annuels')
+  @Header('Cache-Control', 'private, no-store')
+  getAnnualFlows(
+    @CurrentUser() user: CurrentUserPayload,
+    @Query('annee') annee?: string,
+  ) {
+    return this.dashboardService.getAnnualFlows(user.id, annee);
+  }
+
   @Get('summary')
   @Header('Cache-Control', 'private, no-store')
   getSummary(
@@ -21,7 +30,7 @@ export class DashboardController {
     @Query('endDate') endDate?: string,
   ) {
     return this.dashboardService.getSummary(
-      user.role,
+      user.id,
       startDate,
       endDate,
     );

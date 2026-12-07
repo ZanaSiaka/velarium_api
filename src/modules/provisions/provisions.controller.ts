@@ -62,11 +62,15 @@ export class ProvisionsController {
 
   @Get()
   findAll(
+    @Req()
+    request: AuthenticatedRequest,
+
     @Query('dossierId')
     dossierId?: string,
   ) {
     return this.provisionsService.findAll(
       dossierId,
+      this.actor(request),
     );
   }
 

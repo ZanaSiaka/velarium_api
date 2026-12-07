@@ -36,6 +36,18 @@ export class DocumentsController {
   }
 
   @Header('Cache-Control', 'private, no-store')
+  @Get('trash')
+  findTrash(@CurrentUser() user: CurrentUserPayload, @Query('dossierId') dossierId?: string) {
+    return this.documentsService.findTrash(dossierId, user.id);
+  }
+
+  @Header('Cache-Control', 'private, no-store')
+  @Post(':id/restore')
+  restore(@Param('id') id: string, @CurrentUser() user: CurrentUserPayload) {
+    return this.documentsService.restore(id, user.id);
+  }
+
+  @Header('Cache-Control', 'private, no-store')
   @Get(':id/download')
   download(@Param('id') id: string, @CurrentUser() user: CurrentUserPayload) {
     return this.documentsService.getDownloadUrl(id, user.id);

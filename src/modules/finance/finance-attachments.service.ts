@@ -1,11 +1,16 @@
 import {
     BadRequestException,
     ConflictException,
+    ForbiddenException,
     Injectable,
     NotFoundException,
+    Optional,
     ServiceUnavailableException,
     UnauthorizedException,
 } from '@nestjs/common';
+import { Prisma } from '../../../generated/prisma/client';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { PERMISSIONS, Permission } from '../../common/authorization/permissions';
 
 import {
     randomUUID,
@@ -28,7 +33,6 @@ import {
 } from '../activity-log/activity-log.service';
 
 import {
-    FinancePermissionService,
 } from './finance-permission.service';
 
 import {
@@ -63,13 +67,22 @@ export class FinanceAttachmentsService {
         private readonly activityLog:
             ActivityLogService,
 
-        private readonly permissions:
-            FinancePermissionService,
+        // PERM-03.4 — central authorization is MANDATORY (fail-closed).
+        private readonly authorization: AuthorizationService,
     ) { }
 
     // ============================================================
     // HELPERS
     // ============================================================
+
+    /**
+     * PERM-03.3 — financial supporting documents (list, metadata, view, download, deposit, deletion): principal and accountant
+     * ONLY. An ordinary lawyer never reaches them, even on a dossier he is assigned to or responsible for. Read from the database.
+     */
+    private async gate(userId: string | undefined, permission: Permission, db: Prisma.TransactionClient | PrismaService = this.prisma) {
+        const actor = await this.authorization.actor(userId, db);
+        if (!this.authorization.can(actor, permission)) throw new ForbiddenException('Justificatifs financiers réservés au principal et au comptable.');
+    }
 
     private async requireMouvement(
         mouvementId: string,
@@ -152,7 +165,6 @@ export class FinanceAttachmentsService {
         if (!userId) throw new UnauthorizedException('Authentification requise.');
         const actor = await this.prisma.user.findUnique({ where: { id: userId }, select: { active: true, role: true } });
         if (!actor?.active) throw new UnauthorizedException('Compte absent ou inactif.');
-        this.permissions.require(this.permissions.canManagePieceJointes(actor.role), 'Ajout de justificatifs non autorisé.');
         return userId;
     }
 
@@ -178,13 +190,8 @@ export class FinanceAttachmentsService {
             Role,
         userId?: string,
     ) {
-        this.permissions.require(
-            this.permissions.canManagePieceJointes(
-                role,
-            ),
-            'Seul le comptable peut ajouter des justificatifs financiers.',
-        );
 
+        await this.gate(userId, PERMISSIONS.FINANCE_ATTACHMENT_MANAGE);
         const actorId = await this.uploadActor(userId);
         await this.requireMouvement(
             mouvementId,
@@ -230,13 +237,9 @@ export class FinanceAttachmentsService {
         mouvementId: string,
         role:
             Role,
+        userId?: string,
     ) {
-        this.permissions.require(
-            this.permissions.canViewPieceJointes(
-                role,
-            ),
-            'Vous n’avez pas les permissions nécessaires pour consulter les justificatifs financiers.',
-        );
+        await this.gate(userId, PERMISSIONS.FINANCE_ATTACHMENT_READ);
 
         await this.requireMouvement(
             mouvementId,
@@ -282,12 +285,7 @@ export class FinanceAttachmentsService {
         role:
             Role,
     ) {
-        this.permissions.require(
-            this.permissions.canManagePieceJointes(
-                role,
-            ),
-            'Seul le comptable peut ajouter des justificatifs financiers.',
-        );
+        await this.gate(uploadedById, PERMISSIONS.FINANCE_ATTACHMENT_MANAGE);
 
         const mouvement =
             await this.requireMouvement(
@@ -352,6 +350,7 @@ export class FinanceAttachmentsService {
         }
 
         return this.prisma.$transaction(async tx => {
+        await this.gate(uploadedById, PERMISSIONS.FINANCE_ATTACHMENT_MANAGE, tx);
         const piece =
             await tx.pieceJointeFinance.create({
                 data: {
@@ -441,13 +440,9 @@ export class FinanceAttachmentsService {
         id: string,
         role:
             Role,
+        userId?: string,
     ) {
-        this.permissions.require(
-            this.permissions.canViewPieceJointes(
-                role,
-            ),
-            'Vous n’avez pas les permissions nécessaires pour consulter les justificatifs financiers.',
-        );
+        await this.gate(userId, PERMISSIONS.FINANCE_ATTACHMENT_READ);
 
         const piece =
             await this.prisma.pieceJointeFinance.findUnique({
@@ -507,6 +502,7 @@ export class FinanceAttachmentsService {
             await this.findOne(
                 id,
                 role,
+                userId,
             );
 
         validateFinanceStorageKey(piece.storageKey, piece.mouvement.id);
@@ -559,6 +555,7 @@ export class FinanceAttachmentsService {
             await this.findOne(
                 id,
                 role,
+                userId,
             );
 
         validateFinanceStorageKey(piece.storageKey, piece.mouvement.id);
@@ -606,12 +603,7 @@ export class FinanceAttachmentsService {
         role:
             Role,
     ) {
-        this.permissions.require(
-            this.permissions.canManagePieceJointes(
-                role,
-            ),
-            'Seul le comptable peut supprimer un justificatif financier.',
-        );
+        await this.gate(userId, PERMISSIONS.FINANCE_ATTACHMENT_MANAGE);
 
         const piece =
             await this.prisma.pieceJointeFinance.findUnique({

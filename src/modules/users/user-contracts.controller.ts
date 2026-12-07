@@ -4,8 +4,6 @@ import { Type } from 'class-transformer';
 import { IsInt, IsString, MaxLength } from 'class-validator';
 
 import { CurrentUser, CurrentUserPayload } from '../../common/decorators/current-user.decorator';
-import { Roles } from '../../common/decorators/roles.decorator';
-import { Role } from '../../../generated/prisma/client';
 import { UserContractsService } from './user-contracts.service';
 
 export class PrepareContractUploadDto {
@@ -17,8 +15,8 @@ export class ConfirmContractUploadDto {
   @IsString() @MaxLength(8192) uploadToken: string;
 }
 
-// DEV-09 / DEPLOY-02 — contrats des utilisateurs : @Roles est seulement un premier filtre ; le responsable principal est
-// re-vérifié en base par le service à chaque appel. L'import se fait en deux temps, directement vers R2 (zone
+// DEV-09 / DEPLOY-02 / PERM-03.4 — contrats des utilisateurs : aucun @Roles, la décision est prise par le service à chaque appel
+// à partir de la base (consultation : responsable principal et personne concernée ; ajout : responsable principal). L'import se fait en deux temps, directement vers R2 (zone
 // temporaire privée) puis confirmation serveur : aucun fichier ne transite par la fonction. Aucune route de
 // suppression ni de modification.
 @ApiTags('users')
@@ -27,14 +25,25 @@ export class ConfirmContractUploadDto {
 export class UserContractsController {
   constructor(private readonly contracts: UserContractsService) {}
 
-  @Roles(Role.AVOCAT)
+  // Personal contracts of the connected user: same service, target = the caller (never a path identifier).
+  @Get('me/contrats')
+  @Header('Cache-Control', 'private, no-store')
+  listMine(@CurrentUser() actor: CurrentUserPayload) {
+    return this.contracts.list(actor.id, actor.id);
+  }
+
+  @Get('me/contrats/:contratId/acces')
+  @Header('Cache-Control', 'private, no-store')
+  accessMine(@CurrentUser() actor: CurrentUserPayload, @Param('contratId') contratId: string, @Query('mode') mode?: string) {
+    return this.contracts.access(actor.id, actor.id, contratId, mode);
+  }
+
   @Get(':id/contrats')
   @Header('Cache-Control', 'private, no-store')
   list(@CurrentUser() actor: CurrentUserPayload, @Param('id') id: string) {
     return this.contracts.list(actor.id, id);
   }
 
-  @Roles(Role.AVOCAT)
   @Post(':id/contrats/envoi')
   @HttpCode(200)
   @Header('Cache-Control', 'private, no-store')
@@ -42,14 +51,12 @@ export class UserContractsController {
     return this.contracts.prepareUpload(actor.id, id, dto);
   }
 
-  @Roles(Role.AVOCAT)
   @Post(':id/contrats/confirmation')
   @Header('Cache-Control', 'private, no-store')
   confirm(@CurrentUser() actor: CurrentUserPayload, @Param('id') id: string, @Body() dto: ConfirmContractUploadDto) {
     return this.contracts.confirmUpload(actor.id, id, dto);
   }
 
-  @Roles(Role.AVOCAT)
   @Get(':id/contrats/:contratId/acces')
   @Header('Cache-Control', 'private, no-store')
   access(@CurrentUser() actor: CurrentUserPayload, @Param('id') id: string, @Param('contratId') contratId: string, @Query('mode') mode?: string) {

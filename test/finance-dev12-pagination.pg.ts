@@ -15,19 +15,21 @@ import { readFileSync } from 'node:fs';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
+import { roleUserId } from './helpers/authz';
+import { ActivityJournalService } from '../src/modules/activity-log/activity-journal.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
 import { InvitationAuthorizationService } from '../src/modules/auth/invitations/invitation-authorization.service';
 import { decodeCursor, encodeCursor, parsePageQuery } from '../src/common/pagination/keyset';
 
+import { authzFor } from './helpers/authz';
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions, financePermissions);
-const finance = new FinanceService(prisma, activityLog, financePermissions);
+const journal = new ActivityJournalService(prisma, authzFor(prisma), activityLog);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const finance = new FinanceService(prisma, activityLog, authzFor(prisma));
 
 const u = { comptable: '', principal: '', juriste: '', secretaire: '' };
 let bank = '', cash = '', dossierA = '', dossierB = '';
@@ -87,24 +89,24 @@ test('PG — curseur : encodage opaque, limites et refus des valeurs invalides',
 });
 
 test('PG — mouvements : 10 par défaut, pages sans doublon ni omission malgré les dates identiques, ordre chronologique stable, croissant et décroissant', async () => {
-  const first: any = await finance.findMouvements(COMPTABLE, { page: {} });
+  const first: any = await finance.findMouvements(COMPTABLE, { page: {} }, u.comptable);
   assert.equal(first.items.length, 10);
   assert.equal(first.pagination.limit, 10);
   assert.equal(first.pagination.hasMore, true);
   for (const order of ['desc', 'asc'] as const) {
-    const rows = await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { ordre: order, page: { limit: '10', ...(cursor ? { cursor } : {}) } }) as any, 10);
+    const rows = await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { ordre: order, page: { limit: '10', ...(cursor ? { cursor } : {}) } }, u.comptable) as any, 10);
     assert.equal(rows.length, 27, `${order}: aucune omission`);
     assert.equal(new Set(rows.map((r) => r.id)).size, 27, `${order}: aucun doublon`);
     const expected = (await prisma.mouvementFinance.findMany({ orderBy: [{ date: order }, { id: order }], select: { id: true } })).map((r) => r.id);
     assert.deepEqual(rows.map((r) => r.id), expected, `${order}: même ordre que la base`);
   }
   // Another page size walks the same sequence.
-  const small = await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { page: { limit: '4', ...(cursor ? { cursor } : {}) } }) as any, 4);
-  assert.deepEqual(small.map((r) => r.id), (await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { page: { limit: '10', ...(cursor ? { cursor } : {}) } }) as any, 10)).map((r) => r.id));
+  const small = await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { page: { limit: '4', ...(cursor ? { cursor } : {}) } }, u.comptable) as any, 4);
+  assert.deepEqual(small.map((r) => r.id), (await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { page: { limit: '10', ...(cursor ? { cursor } : {}) } }, u.comptable) as any, 10)).map((r) => r.id));
   // A movement recorded BETWEEN two pages neither repeats nor skips a row (an OFFSET would shift by one).
-  const page1: any = await finance.findMouvements(COMPTABLE, { page: { limit: '10' } });
+  const page1: any = await finance.findMouvements(COMPTABLE, { page: { limit: '10' } }, u.comptable);
   await prisma.mouvementFinance.create({ data: makeMovement(900, { date: new Date('2030-01-01T00:00:00Z') }) });
-  const page2: any = await finance.findMouvements(COMPTABLE, { page: { limit: '10', cursor: page1.pagination.nextCursor } });
+  const page2: any = await finance.findMouvements(COMPTABLE, { page: { limit: '10', cursor: page1.pagination.nextCursor } }, u.comptable);
   assert.deepEqual(page2.items.map((r: any) => r.id), small.slice(10, 20).map((r) => r.id), 'page 2 inchangée par une écriture récente');
   assert.ok(!page2.items.some((r: any) => page1.items.some((p: any) => p.id === r.id)));
   await prisma.mouvementFinance.delete({ where: { id: 'dev12-mv-0900' } });
@@ -115,17 +117,17 @@ test('PG — mouvements : la requête de page est bornée (take = limite + 1, ja
   const original = prisma.mouvementFinance.findMany.bind(prisma.mouvementFinance);
   (prisma.mouvementFinance as any).findMany = (args: any) => { seen.push(args.take ?? -1); return original(args); };
   try {
-    await finance.findMouvements(COMPTABLE, { page: { limit: '10' } });
-    await finance.findMouvements(COMPTABLE, { type: 'SORTIE', page: { limit: '5' } });
-    await finance.findMouvements(COMPTABLE, {});
+    await finance.findMouvements(COMPTABLE, { page: { limit: '10' } }, u.comptable);
+    await finance.findMouvements(COMPTABLE, { type: 'SORTIE', page: { limit: '5' } }, u.comptable);
+    await finance.findMouvements(COMPTABLE, {}, u.comptable);
   } finally { (prisma.mouvementFinance as any).findMany = original; }
   assert.deepEqual(seen, [11, 6, -1], 'page : take = limite + 1 ; sans page : lecture complète historique (tests et outils internes)');
-  const legacy: any = await finance.findMouvements(COMPTABLE, {});
+  const legacy: any = await finance.findMouvements(COMPTABLE, {}, u.comptable);
   assert.ok(Array.isArray(legacy) && legacy.length === 27);
 });
 
 test('PG — filtres conservés côté PostgreSQL : type, compte (source ou destination), catégorie, période, dossier, recherche, statut ; décomptes de TOUT le périmètre', async () => {
-  const all = async (options: object) => walk<any>((cursor) => finance.findMouvements(COMPTABLE, { ...options, page: { limit: '10', ...(cursor ? { cursor } : {}) } }) as any, 10);
+  const all = async (options: object) => walk<any>((cursor) => finance.findMouvements(COMPTABLE, { ...options, page: { limit: '10', ...(cursor ? { cursor } : {}) } }, u.comptable) as any, 10);
   assert.equal((await all({ type: 'SORTIE' })).length, 9);
   assert.equal((await all({ caisseId: cash })).length, 9, 'compte destination d’un transfert');
   assert.equal((await all({ caisseId: bank })).length, 27);
@@ -143,30 +145,30 @@ test('PG — filtres conservés côté PostgreSQL : type, compte (source ou dest
   assert.equal((await all({ q: 'fourniture' })).length, 27, 'catégorie');
   assert.equal((await all({ q: 'comptable' })).length, 27, 'auteur');
   // Counts describe the whole filtered scope, whatever the page.
-  const page: any = await finance.findMouvements(COMPTABLE, { type: 'SORTIE', page: { limit: '5' } });
+  const page: any = await finance.findMouvements(COMPTABLE, { type: 'SORTIE', page: { limit: '5' } }, u.comptable);
   assert.equal(page.items.length, 5);
   assert.deepEqual([page.counts.total, page.counts.SORTIE, page.counts.ENTREE, page.counts.TRANSFERT, page.counts.totalSansRecherche], [9, 9, 0, 0, 9]);
-  const unfiltered: any = await finance.findMouvements(COMPTABLE, { page: {} });
+  const unfiltered: any = await finance.findMouvements(COMPTABLE, { page: {} }, u.comptable);
   assert.deepEqual([unfiltered.counts.total, unfiltered.counts.ENTREE, unfiltered.counts.SORTIE, unfiltered.counts.TRANSFERT, unfiltered.counts.annules, unfiltered.counts.contrePassations], [27, 9, 9, 9, 0, 0]);
-  await assert.rejects(finance.findMouvements(COMPTABLE, { statut: 'INCONNU' as any, page: {} }), BadRequestException);
-  await assert.rejects(finance.findMouvements(COMPTABLE, { ordre: 'x' as any, page: {} }), BadRequestException);
-  await assert.rejects(finance.findMouvements(COMPTABLE, { q: 'x'.repeat(101), page: {} }), BadRequestException);
+  await assert.rejects(finance.findMouvements(COMPTABLE, { statut: 'INCONNU' as any, page: {} }, u.comptable), BadRequestException);
+  await assert.rejects(finance.findMouvements(COMPTABLE, { ordre: 'x' as any, page: {} }, u.comptable), BadRequestException);
+  await assert.rejects(finance.findMouvements(COMPTABLE, { q: 'x'.repeat(101), page: {} }, u.comptable), BadRequestException);
 });
 
 test('PG — statuts : annulation par contre-passation, « Annulé » et « Contre-passation » filtrés par PostgreSQL, décomptes exacts', async () => {
   const entry: any = await finance.createManualMouvement({ type: 'ENTREE', montant: 321, categorie: 'DEPOT', caisseId: bank, moyenPaiement: 'VIREMENT', source: 'AUTRE', sourceLibelle: 'Apport DEV-12', description: 'Dépôt à annuler', date: '2026-11-20' } as any, u.comptable, COMPTABLE, randomUUID());
   await cancellations.cancel({ cible: 'MOUVEMENT', cibleId: entry.id, motif: 'Saisie en double du dépôt' } as any, u.comptable, randomUUID());
-  const status = async (statut: string) => walk<any>((cursor) => finance.findMouvements(COMPTABLE, { statut: statut as any, page: { limit: '10', ...(cursor ? { cursor } : {}) } }) as any, 10);
+  const status = async (statut: string) => walk<any>((cursor) => finance.findMouvements(COMPTABLE, { statut: statut as any, page: { limit: '10', ...(cursor ? { cursor } : {}) } }, u.comptable) as any, 10);
   const cancelled = await status('ANNULE'), counter = await status('CONTRE_PASSATION'), live = await status('EN_VIGUEUR');
   assert.equal(cancelled.length, 1);
   assert.equal(cancelled[0].id, entry.id);
   assert.equal(counter.length, 1);
   assert.equal(counter[0].source, 'CONTRE_PASSATION');
   assert.equal(live.length, 27, 'les 27 mouvements ordinaires restent en vigueur');
-  const page: any = await finance.findMouvements(COMPTABLE, { page: {} });
+  const page: any = await finance.findMouvements(COMPTABLE, { page: {} }, u.comptable);
   assert.deepEqual([page.counts.total, page.counts.annules, page.counts.contrePassations], [29, 1, 1]);
   // The justificatif / cancellation data of every row is still returned (original keeps its cancellation).
-  const original = (await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { page: { limit: '10', ...(cursor ? { cursor } : {}) } }) as any, 10)).find((r) => r.id === entry.id);
+  const original = (await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { page: { limit: '10', ...(cursor ? { cursor } : {}) } }, u.comptable) as any, 10)).find((r) => r.id === entry.id);
   assert.equal(original.annulationOrigine.motif, 'Saisie en double du dépôt');
 });
 
@@ -175,7 +177,7 @@ test('PG — dépenses du dossier : totaux par devise calculés par PostgreSQL s
   const created: any[] = [];
   for (let i = 1; i <= 14; i += 1) created.push(await finance.createDossierExpense(dossierA, dto(100 * i, i % 2 ? 'TRANSPORT' : 'FOURNITURES'), u.comptable, COMPTABLE, randomUUID()));
   await cancellations.cancel({ cible: 'MOUVEMENT', cibleId: created[0].id, motif: 'Dépense saisie par erreur' } as any, u.comptable, randomUUID());
-  const read = (options: object = {}) => finance.findMouvements(COMPTABLE, { dossierId: dossierA, type: 'SORTIE', avecTotaux: true, ...options }) as any;
+  const read = (options: object = {}) => finance.findMouvements(COMPTABLE, { dossierId: dossierA, type: 'SORTIE', avecTotaux: true, ...options }, u.comptable) as any;
   const firstPage = await read({ page: {} });
   const legacy = await read();
   assert.equal(firstPage.items.length, 10);
@@ -198,7 +200,7 @@ test('PG — dépenses du dossier : totaux par devise calculés par PostgreSQL s
 });
 
 test('PG — fiche d’un compte : première page de 10, décomptes de tous les mouvements (dont transferts émis / reçus), lecture complète historique conservée', async () => {
-  const sheet: any = await finance.findCaisse(cash, COMPTABLE, undefined, { movementsLimit: 10 });
+  const sheet: any = await finance.findCaisse(cash, COMPTABLE, undefined, { movementsLimit: 10 }, u.comptable);
   assert.equal(sheet.mouvements.length, 10);
   assert.equal(sheet.mouvementsPagination.hasMore, true);
   const expected = await prisma.mouvementFinance.count({ where: { OR: [{ caisseId: cash }, { caisseDestinationId: cash }] } });
@@ -206,10 +208,10 @@ test('PG — fiche d’un compte : première page de 10, décomptes de tous les 
   assert.equal(sheet.mouvementsCounts.transfertsRecus, 9);
   assert.equal(sheet.mouvementsCounts.transfertsEmis, 0);
   assert.equal(sheet.mouvementsCounts.ENTREE + sheet.mouvementsCounts.SORTIE + sheet.mouvementsCounts.TRANSFERT, expected);
-  const rest = await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { caisseId: cash, page: { limit: '10', ...(cursor ? { cursor } : {}) } }) as any, 10);
+  const rest = await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { caisseId: cash, page: { limit: '10', ...(cursor ? { cursor } : {}) } }, u.comptable) as any, 10);
   assert.deepEqual(rest.slice(0, 10).map((r) => r.id), sheet.mouvements.map((r: any) => r.id), 'la suite continue la même séquence');
   assert.equal(rest.length, expected);
-  const full: any = await finance.findCaisse(cash, COMPTABLE);
+  const full: any = await finance.findCaisse(cash, COMPTABLE, undefined, undefined, u.comptable);
   assert.equal(full.mouvements.length, expected);
   assert.equal(full.mouvementsPagination, undefined);
 });
@@ -219,8 +221,8 @@ test('PG — journal d’activité : 10 par défaut, curseur stable avec horodat
   await prisma.activityLog.createMany({ data: Array.from({ length: 31 }, (_, i) => ({
     id: `dev12-log-${String(i).padStart(3, '0')}`, userId: i % 2 ? u.principal : u.comptable, action: 'DOSSIER_MODIFIE', entityType: 'Dossier', entityId: dossierA, dossierId: dossierA, createdAt: stamp(i),
   })) });
-  const mine = async (viewer: string, filters: object = {}) => walk<any>((cursor) => activityLog.findAll(viewer, { ...filters, limit: '10', ...(cursor ? { cursor } : {}) }) as any, 10);
-  const first: any = await activityLog.findAll(u.principal, {});
+  const mine = async (viewer: string, filters: object = {}) => walk<any>((cursor) => journal.findAll(viewer, { ...filters, limit: '10', ...(cursor ? { cursor } : {}) }) as any, 10);
+  const first: any = await journal.findAll(u.principal, {});
   assert.equal(first.items.length, 10, '10 par défaut');
   const rows = (await mine(u.principal)).filter((r) => r.id.startsWith('dev12-log-'));
   assert.equal(rows.length, 31);
@@ -233,14 +235,14 @@ test('PG — journal d’activité : 10 par défaut, curseur stable avec horodat
   const forDossier = (await mine(u.principal, { dossierId: dossierA })).filter((r) => r.id.startsWith('dev12-log-'));
   assert.equal(forDossier.length, 31);
   // A row written between two pages neither repeats nor skips.
-  const p1: any = await activityLog.findAll(u.principal, { limit: '10' });
+  const p1: any = await journal.findAll(u.principal, { limit: '10' });
   const beforeIds = (await mine(u.principal)).map((r) => r.id);
   await prisma.activityLog.create({ data: { userId: u.principal, action: 'DOSSIER_MODIFIE', entityType: 'Dossier', entityId: dossierA, dossierId: dossierA, createdAt: new Date('2031-01-01T00:00:00Z') } });
-  const p2: any = await activityLog.findAll(u.principal, { limit: '10', cursor: p1.pagination.nextCursor });
+  const p2: any = await journal.findAll(u.principal, { limit: '10', cursor: p1.pagination.nextCursor });
   assert.ok(!p2.items.some((r: any) => p1.items.some((p: any) => p.id === r.id)));
   assert.deepEqual(p2.items.map((r: any) => r.id), beforeIds.slice(10, 20), 'page 2 inchangée par une écriture récente');
-  assert.equal(await code(activityLog.findAll(u.principal, { limit: '0' })), 400);
-  assert.equal(await code(activityLog.findAll(u.principal, { cursor: 'nope' })), 400);
+  assert.equal(await code(journal.findAll(u.principal, { limit: '0' })), 400);
+  assert.equal(await code(journal.findAll(u.principal, { cursor: 'nope' })), 400);
 });
 
 test('PG — confidentialité du journal : rôle sans droit financier ou dossier ne reçoit JAMAIS ces lignes, sur aucune page ; historique du dossier réservé aux avocats', async () => {
@@ -250,47 +252,52 @@ test('PG — confidentialité du journal : rôle sans droit financier ou dossier
     { id: 'dev12-secret-3', userId: u.comptable, action: 'KYC_MODIFIE', entityType: 'KycDossier', entityId: 'z', createdAt: new Date('2026-12-01T00:00:02Z') },
     { id: 'dev12-public-1', userId: u.comptable, action: 'CLIENT_CREE', entityType: 'Client', entityId: 'c', createdAt: new Date('2026-12-01T00:00:03Z') },
   ] });
-  const walkAs = (viewer: string) => walk<any>((cursor) => activityLog.findAll(viewer, { limit: '5', ...(cursor ? { cursor } : {}) }) as any, 5);
-  const asJuriste = (await walkAs(u.juriste)).map((r) => r.id);
-  assert.ok(asJuriste.includes('dev12-public-1'));
-  for (const hidden of ['dev12-secret-1', 'dev12-secret-2', 'dev12-secret-3']) assert.ok(!asJuriste.includes(hidden), hidden);
-  assert.ok(!asJuriste.some((id) => id.startsWith('dev12-log-')), 'journal de dossier : réservé aux avocats');
-  const asComptable = (await walkAs(u.comptable)).map((r) => r.id);
-  assert.ok(asComptable.includes('dev12-secret-1') && !asComptable.includes('dev12-secret-3'), 'finance visible, KYC jamais dans le journal générique');
-  assert.equal(await code(activityLog.findAll(u.juriste, { dossierId: dossierA })), 403);
-  assert.equal(await code(activityLog.findAll(undefined as any, {})), 401);
+  // PERM-03.4: the general journal is principal-only; finance rows live in the financial journal (principal / accountant).
+  const walkAs = (viewer: string, read: 'findAll' | 'findFinance' = 'findAll') => walk<any>((cursor) => journal[read](viewer, { limit: '5', ...(cursor ? { cursor } : {}) }) as any, 5);
+  assert.equal(await code(journal.findAll(u.juriste, {})), 403);
+  assert.equal(await code(journal.findAll(u.comptable, {})), 403);
+  assert.equal(await code(journal.findFinance(u.juriste, {})), 403);
+  const asPrincipal = (await walkAs(u.principal)).map((r) => r.id);
+  assert.ok(asPrincipal.includes('dev12-public-1'));
+  assert.ok(!asPrincipal.includes('dev12-secret-3'), 'KYC jamais dans le journal générique, même pour le principal');
+  const asComptable = (await walkAs(u.comptable, 'findFinance')).map((r) => r.id);
+  assert.ok(asComptable.includes('dev12-secret-1') && !asComptable.includes('dev12-secret-3'), 'finance visible, KYC jamais dans le journal');
+  assert.ok(!asComptable.includes('dev12-public-1'), 'le journal financier ne contient que la finance');
+  assert.equal(await code(journal.findAll(u.juriste, { dossierId: dossierA })), 403);
+  assert.equal(await code(journal.findAll(undefined as any, {})), 401);
   // Dossier history: lawyers only, 10 by default, keyset.
   await prisma.activityLog.createMany({ data: Array.from({ length: 23 }, (_, i) => ({
     id: `dev12-hist-${String(i).padStart(3, '0')}`, userId: u.principal, action: i % 2 ? 'DOSSIER_MODIFIE' : 'DOSSIER_ARCHIVE', entityType: 'Dossier', entityId: dossierB, dossierId: dossierB, createdAt: new Date(Date.UTC(2026, 8, 1 + Math.floor(i / 5))),
   })) });
-  const history = (cursor?: string) => activityLog.findDossierHistory(dossierB, u.principal, { limit: '10', ...(cursor ? { cursor } : {}) } as any) as any;
+  const history = (cursor?: string) => journal.findDossierHistory(dossierB, u.principal, { limit: '10', ...(cursor ? { cursor } : {}) } as any) as any;
   const rows = await walk<any>(history, 10);
   assert.equal(rows.length, 23);
   assert.equal(new Set(rows.map((r) => r.id)).size, 23);
-  assert.equal(((await activityLog.findDossierHistory(dossierB, u.principal, {} as any)) as any).items.length, 10);
-  assert.equal(await code(activityLog.findDossierHistory(dossierB, u.juriste, {} as any)), 403);
-  assert.equal(await code(activityLog.findDossierHistory(dossierB, u.secretaire, {} as any)), 403);
+  assert.equal(((await journal.findDossierHistory(dossierB, u.principal, {} as any)) as any).items.length, 10);
+  // Not assigned → the dossier does not exist for them (404), never an existence leak.
+  assert.equal(await code(journal.findDossierHistory(dossierB, u.juriste, {} as any)), 404);
+  assert.equal(await code(journal.findDossierHistory(dossierB, u.secretaire, {} as any)), 404);
 });
 
 test('PG — permissions financières préservées : sans droit de consultation, aucun mouvement, aucun décompte, aucune page', async () => {
   for (const role of [JURISTE, 'SECRETARIAT' as any]) {
-    assert.equal(await code(finance.findMouvements(role, { page: {} })), 403);
-    assert.equal(await code(finance.findCaisse(cash, role, undefined, { movementsLimit: 10 })), 403);
+    assert.equal(await code(finance.findMouvements(role, { page: {} }, await roleUserId(prisma, role))), 403);
+    assert.equal(await code(finance.findCaisse(cash, role, undefined, { movementsLimit: 10 }, await roleUserId(prisma, role))), 403);
   }
-  assert.equal(await code(finance.findMouvements(AVOCAT, { page: {} })), 'ok');
+  assert.equal(await code(finance.findMouvements(AVOCAT, { page: {} }, u.principal)), 'ok');
 });
 
 test('PG — volume : une page de 10 ne lit que 11 lignes et reste bien plus rapide que la lecture complète sur 3 000 mouvements ; index de pagination présents', async () => {
   await prisma.mouvementFinance.createMany({ data: Array.from({ length: 3000 }, (_, i) => makeMovement(1000 + i, { date: new Date(Date.UTC(2025, 0, 1, 0, 0, 0) + i * 60_000) })) });
   const time = async (fn: () => Promise<unknown>) => { const start = process.hrtime.bigint(); await fn(); return Number(process.hrtime.bigint() - start) / 1e6; };
-  await finance.findMouvements(COMPTABLE, { page: {} });
-  const pageMs = await time(() => finance.findMouvements(COMPTABLE, { page: {} }));
-  const fullMs = await time(() => finance.findMouvements(COMPTABLE, {}));
-  const deepCursor = ((await finance.findMouvements(COMPTABLE, { page: { limit: '50' } })) as any).pagination.nextCursor;
-  const deepMs = await time(() => finance.findMouvements(COMPTABLE, { page: { cursor: deepCursor } }));
+  await finance.findMouvements(COMPTABLE, { page: {} }, u.comptable);
+  const pageMs = await time(() => finance.findMouvements(COMPTABLE, { page: {} }, u.comptable));
+  const fullMs = await time(() => finance.findMouvements(COMPTABLE, {}, u.comptable));
+  const deepCursor = ((await finance.findMouvements(COMPTABLE, { page: { limit: '50' } }, u.comptable)) as any).pagination.nextCursor;
+  const deepMs = await time(() => finance.findMouvements(COMPTABLE, { page: { cursor: deepCursor } }, u.comptable));
   console.log(`PERF mouvements : page de 10 = ${pageMs.toFixed(1)} ms, lecture complète (3 000+) = ${fullMs.toFixed(1)} ms, page suivante = ${deepMs.toFixed(1)} ms`);
   assert.ok(pageMs < fullMs, 'la page est plus rapide que la lecture complète');
-  const rows = await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { page: { limit: '50', ...(cursor ? { cursor } : {}) } }) as any, 50);
+  const rows = await walk<any>((cursor) => finance.findMouvements(COMPTABLE, { page: { limit: '50', ...(cursor ? { cursor } : {}) } }, u.comptable) as any, 50);
   assert.equal(rows.length, await prisma.mouvementFinance.count());
   assert.equal(new Set(rows.map((r) => r.id)).size, rows.length, 'aucun doublon sur 3 000 mouvements');
   const indexes = (await prisma.$queryRaw<{ indexname: string }[]>`SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname IN ('ActivityLog_createdAt_id_idx','ActivityLog_dossierId_createdAt_id_idx','ActivityLog_userId_createdAt_id_idx','MouvementFinance_date_id_idx')`).map((r) => r.indexname).sort();
@@ -302,11 +309,11 @@ test('PG — volume : une page de 10 ne lit que 11 lignes et reste bien plus rap
 });
 
 test('PG — aucune écriture et aucune règle métier modifiée : la lecture paginée ne touche ni mouvements, ni soldes, ni journal', async () => {
-  const state = async () => [await prisma.mouvementFinance.count(), await prisma.activityLog.count(), (await finance.findCaisse(bank, COMPTABLE)).soldeExact, (await finance.findCaisse(cash, COMPTABLE)).soldeExact];
+  const state = async () => [await prisma.mouvementFinance.count(), await prisma.activityLog.count(), (await finance.findCaisse(bank, COMPTABLE, undefined, undefined, u.comptable)).soldeExact, (await finance.findCaisse(cash, COMPTABLE, undefined, undefined, u.comptable)).soldeExact];
   const before = await state();
-  await finance.findMouvements(COMPTABLE, { page: {} });
-  await finance.findMouvements(COMPTABLE, { q: 'achat', statut: 'EN_VIGUEUR', page: {} });
-  await activityLog.findAll(u.principal, {});
+  await finance.findMouvements(COMPTABLE, { page: {} }, u.comptable);
+  await finance.findMouvements(COMPTABLE, { q: 'achat', statut: 'EN_VIGUEUR', page: {} }, u.comptable);
+  await journal.findAll(u.principal, {});
   assert.deepEqual(await state(), before);
   const source = readFileSync('src/modules/finance/finance.controller.ts', 'utf8');
   assert.match(source, /@Query\('limit'\) limit\?: string/);

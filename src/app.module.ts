@@ -25,6 +25,7 @@ import { PaiementsModule } from './modules/paiements/paiements.module';
 import { FinanceModule } from './modules/finance/finance.module';
 import { GoogleCalendarModule } from './modules/google-calendar/google-calendar.module';
 import { InternalCronModule } from './modules/internal/internal-cron.module';
+import { PermissionsModule } from './modules/permissions/permissions.module';
 @Module({
   imports: [
     SanctionsModule,
@@ -51,6 +52,8 @@ import { InternalCronModule } from './modules/internal/internal-cron.module';
     GoogleCalendarModule,
     // DEPLOY-02 — scheduled passes (secured by CRON_SECRET); no permanent worker on Vercel.
     InternalCronModule,
+    // PERM-03.4 — central permission contract of the connected user (frontend adaptation only).
+    PermissionsModule,
   ],
 
   controllers: [AppController],

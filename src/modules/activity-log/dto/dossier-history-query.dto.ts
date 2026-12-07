@@ -37,3 +37,17 @@ export class ActivityLogQueryDto {
   @MaxLength(400)
   cursor?: string;
 }
+
+export class ExportQueryDto {
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(200)
+  dossierId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(200)
+  userId?: string;
+}

@@ -184,6 +184,13 @@ model User {
 
   evenementsCrees Evenement[] @relation("EvenementCreatedBy")
 
+  // PERM-03.2 — relations inverses : participations aux événements, suppressions logiques de documents, clients créés.
+  evenementsParticipes EvenementParticipant[]
+
+  documentsSupprimes Document[] @relation("DocumentDeletedBy")
+
+  clientsCrees Client[] @relation("ClientCreatedBy")
+
   tachesAssignees Tache[] @relation("TachesAssignees")
 
   tachesCreees Tache[] @relation("TachesCreees")
@@ -603,6 +610,8 @@ enum AuthRateLimitScope {
   PASSWORD_RESET_REQUEST_ACCOUNT // RESET-02
   PASSWORD_RESET_REQUEST_IP
   PASSWORD_RESET_CONFIRM_IP
+  SANCTION_SEARCH_ACCOUNT // PERM-05.1
+  SANCTION_SEARCH_IP
 }
 
 // DEV-01.4 — occurrences comptées par fenêtre glissante. keyTag = HMAC (clé OTP dérivée) de
@@ -655,6 +664,11 @@ model Client {
 
   notes String?
 
+  // PERM-03.2 — auteur de la création ou de l'import (null : client historique, auteur inconnu).
+  createdById String?
+
+  createdBy User? @relation("ClientCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+
   createdAt DateTime @default(now())
 
   updatedAt DateTime @updatedAt
@@ -666,6 +680,8 @@ model Client {
   dossiers Dossier[]
 
   factures Facture[]
+
+  @@index([createdById])
 }
 
 // Confirmation ledger only: previews never write to the database.
@@ -839,6 +855,26 @@ model Evenement {
   createdBy User @relation("EvenementCreatedBy", fields: [createdById], references: [id])
 
   dossier Dossier? @relation(fields: [dossierId], references: [id])
+
+  // PERM-03.2 — participants des événements généraux du cabinet (droit de consultation).
+  participants EvenementParticipant[]
+}
+
+model EvenementParticipant {
+  id String @id @default(cuid())
+
+  evenementId String
+
+  userId String
+
+  createdAt DateTime @default(now())
+
+  evenement Evenement @relation(fields: [evenementId], references: [id], onDelete: Cascade)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([evenementId, userId])
+  @@index([userId])
 }
 
 model GoogleCalendarConnection {
@@ -1200,11 +1236,20 @@ model Document {
 
   createdAt DateTime @default(now())
 
+  // PERM-03.2 — suppression logique (corbeille) : l'objet de stockage et la ligne sont conservés.
+  deletedAt DateTime?
+
+  deletedById String?
+
+  deletedBy User? @relation("DocumentDeletedBy", fields: [deletedById], references: [id], onDelete: Restrict)
+
   dossier Dossier @relation(fields: [dossierId], references: [id], onDelete: Cascade)
 
   uploadedBy User @relation("DocumentUploadedBy", fields: [uploadedById], references: [id])
 
   consultations DocumentConsultation[]
+
+  @@index([dossierId, deletedAt])
 }
 
 model DocumentConsultation {
@@ -1626,6 +1671,8 @@ enum TypeNotification {
   TACHE_ASSIGNEE
   // DEV-03 — nouvel avocat responsable ou collaborateur d'un dossier.
   DOSSIER_ASSIGNE
+  // PERM-03.4 — une tâche ouverte reste assignée à une personne retirée du dossier : le responsable doit la réaffecter.
+  TACHE_REAFFECTATION_REQUISE
 }
 
 // DEV-02 — état de l'envoi e-mail d'une notification (AUCUN : notification interne seule).

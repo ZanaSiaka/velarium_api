@@ -10,9 +10,6 @@ import {
     FinanceService,
 } from './finance.service';
 
-import {
-    FinancePermissionService,
-} from './finance-permission.service';
 
 import {
     FinanceAttachmentsService,
@@ -30,6 +27,7 @@ import {
     S3Module,
 } from '../../common/s3/s3.module';
 import { InvitationAuthorityCoreModule } from '../auth/invitations/invitation-authority-core.module';
+import { AuthorizationModule } from '../../common/authorization/authorization.module';
 import { FinanceCancellationService } from './finance-cancellation.service';
 import { FinanceCancellationPermissionService } from './finance-cancellation-permission.service';
 
@@ -50,6 +48,9 @@ import { FinanceCancellationPermissionService } from './finance-cancellation-per
 
         // FINANCE F04.2 — read-only use of the AUTH-02 principal (InvitationAuthorizationService).
         InvitationAuthorityCoreModule,
+
+        // PERM-03.3 — central authorization (actor, principal, dossier assignments).
+        AuthorizationModule,
     ],
 
     controllers: [
@@ -58,8 +59,6 @@ import { FinanceCancellationPermissionService } from './finance-cancellation-per
 
     providers: [
         FinanceService,
-
-        FinancePermissionService,
 
         FinanceAttachmentsService,
 
@@ -70,8 +69,6 @@ import { FinanceCancellationPermissionService } from './finance-cancellation-per
 
     exports: [
         FinanceService,
-
-        FinancePermissionService,
 
         FinanceAttachmentsService,
     ],

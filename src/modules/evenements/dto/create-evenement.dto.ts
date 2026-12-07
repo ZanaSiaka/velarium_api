@@ -1,4 +1,4 @@
-import { IsDateString, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { ArrayMaxSize, IsArray, IsDateString, IsEnum, IsNotEmpty, IsOptional, IsString } from 'class-validator';
 import { EvenementType } from '../../../../generated/prisma/client';
 
 export class CreateEvenementDto {
@@ -31,4 +31,11 @@ export class CreateEvenementDto {
   @IsOptional()
   @IsString()
   dossierId?: string | null;
+
+  // PERM-03.2 — participants (general events only): the right to CONSULT. The creator is always added.
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @IsString({ each: true })
+  participantIds?: string[];
 }

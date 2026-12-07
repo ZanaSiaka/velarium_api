@@ -8,7 +8,6 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client';
 import { FinanceService } from '../src/modules/finance/finance.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
 import {
   IDEMPOTENCY_CONFLICT_CODE,
@@ -20,6 +19,7 @@ import {
   readAccountProof,
 } from '../src/common/finance/account-idempotency';
 
+import { authzFor } from './helpers/authz';
 type Row = Record<string, any>;
 const D = (value: string | number) => new Prisma.Decimal(value);
 
@@ -63,6 +63,8 @@ function makeDb() {
           return { ...row };
         },
       },
+      user: { findUnique: async ({ where }: any) => ({ id: where.id, role: String(where.id).startsWith('role:') ? String(where.id).slice(5) : 'COMPTABLE', active: true }) },
+      invitationAuthority: { findUnique: async () => null },
       mouvementFinance: { groupBy: async () => [] },
       activityLog: {
         findFirst: async ({ where }: any) =>
@@ -96,6 +98,8 @@ function makeDb() {
     };
   };
   const prisma: any = {
+    user: { findUnique: async ({ where }: any) => ({ id: where.id, role: String(where.id).startsWith('role:') ? String(where.id).slice(5) : 'COMPTABLE', active: true }) },
+    invitationAuthority: { findUnique: async () => null },
     $transaction: async (work: (client: any) => Promise<unknown>) => {
       const staged: Record<string, Map<string, Row>> = {};
       const result = await work(tx(staged)); // throws → nothing committed (rollback)
@@ -116,11 +120,7 @@ function makeDb() {
 
 function service(db = makeDb()) {
   const prisma = db.prisma;
-  const finance = new FinanceService(
-    prisma,
-    new ActivityLogService(prisma),
-    new FinancePermissionService(),
-  );
+  const finance = new FinanceService(prisma, new ActivityLogService(prisma), authzFor(prisma));
   return { finance, db };
 }
 const ACCOUNT = {
@@ -422,12 +422,12 @@ test('13. Permission insuffisante : 403 avant toute lecture ou écriture, y comp
   const { finance, db } = service();
   for (const role of ['SECRETARIAT', 'COLLABORATEUR_ASSOCIE', 'JURISTE'])
     await assert.rejects(
-      finance.createCaisse(ACCOUNT, 'u1', role as any, KEY),
+      finance.createCaisse(ACCOUNT, `role:${role}`, role as any, KEY),
       (error: any) => error.status === 403,
     );
   await finance.createCaisse(ACCOUNT, 'u1', 'COMPTABLE' as any, KEY);
   await assert.rejects(
-    finance.createCaisse(ACCOUNT, 'u1', 'SECRETARIAT' as any, KEY),
+    finance.createCaisse(ACCOUNT, 'role:SECRETARIAT', 'SECRETARIAT' as any, KEY),
     (error: any) => error.status === 403,
     'replay never bypasses permissions',
   );

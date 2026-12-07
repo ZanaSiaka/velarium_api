@@ -19,11 +19,11 @@ import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient } from '../generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
 import { InvitationAuthorizationService } from '../src/modules/auth/invitations/invitation-authorization.service';
 import { FacturesService } from '../src/modules/factures/factures.service';
 import { ProvisionsService } from '../src/modules/provisions/provisions.service';
+import { authzFor } from './helpers/authz';
 
 const latency = { ms: 0 };
 const link = { overlaps: 0 };
@@ -62,10 +62,9 @@ const client = new PrismaClient({ adapter: new PrismaPg(remotePool()), log: [{ e
 (client as any).$on('query', (event: { query: string }) => queries.push(event.query));
 const prisma = client as unknown as PrismaService;
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const factures = new FacturesService(prisma, activityLog);
-const provisions = new ProvisionsService(prisma, financePermissions, cancellationPermissions);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, cancellationPermissions, authzFor(prisma));
 const MOTIF = 'Imputation saisie sur la mauvaise facture';
 let comptable = '', bank = '', clientId = '', principal = '';
 

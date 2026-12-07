@@ -31,6 +31,9 @@ export const DEFAULT_AUTH_RATE_LIMITS: RateLimitTable = Object.freeze({
   PASSWORD_RESET_REQUEST_ACCOUNT: { limit: 3, windowMs: 15 * MIN }, // per submitted identity, known or not
   PASSWORD_RESET_REQUEST_IP: { limit: 10, windowMs: 15 * MIN },
   PASSWORD_RESET_CONFIRM_IP: { limit: 20, windowMs: 15 * MIN },
+  // PERM-05.1 — sanctions search (name lookup into sensitive data): persistent, shared by every instance of the API
+  SANCTION_SEARCH_ACCOUNT: { limit: 30, windowMs: MIN },
+  SANCTION_SEARCH_IP: { limit: 60, windowMs: MIN },
 });
 
 export class AuthRateLimitConfigurationError extends Error {

@@ -18,6 +18,13 @@ export const USER_ADMIN_SELECT = {
   updatedAt: true,
 } as const satisfies Prisma.UserSelect;
 
+/** Minimal directory entry (PERM-03.4): identity and role only — no e-mail, no status, no dates. */
+export const USER_DIRECTORY_SELECT = {
+  id: true,
+  name: true,
+  role: true,
+} as const satisfies Prisma.UserSelect;
+
 /** GET /users/:id — the admin fields plus the employment contracts and documents (unchanged content). */
 export const USER_DETAIL_SELECT = {
   ...USER_ADMIN_SELECT,

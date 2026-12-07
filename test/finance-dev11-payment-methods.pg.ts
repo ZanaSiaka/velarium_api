@@ -15,7 +15,6 @@ import { randomUUID } from 'node:crypto';
 import { BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
@@ -24,16 +23,18 @@ import { FacturesService } from '../src/modules/factures/factures.service';
 import { ProvisionsService } from '../src/modules/provisions/provisions.service';
 import { DossiersService } from '../src/modules/dossiers/dossiers.service';
 import { allowedPaymentMethods } from '../src/common/finance/payment-methods';
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions, financePermissions);
-const finance = new FinanceService(prisma, activityLog, financePermissions);
-const factures = new FacturesService(prisma, activityLog, cancellationPermissions);
-const provisions = new ProvisionsService(prisma, financePermissions, cancellationPermissions);
-const dossiers = new DossiersService(prisma, activityLog, financePermissions);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const finance = new FinanceService(prisma, activityLog, authzFor(prisma));
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, cancellationPermissions, authzFor(prisma));
+const dossiers = new DossiersService(prisma, activityLog, authzFor(prisma));
 
 const u = { comptable: '', principal: '' };
 let clientId = '';
@@ -84,10 +85,10 @@ test('PG — matrice par défaut conservée, EPARGNE/VIREMENT, moyens historique
   assert.deepEqual((await prisma.caisse.findUniqueOrThrow({ where: { id: acc.legacyCard } })).moyensOperation, ['CARTE']);
   assert.deepEqual((await prisma.caisse.findUniqueOrThrow({ where: { id: acc.legacyWallet } })).moyensOperation, ['MOBILE_MONEY']);
   // The front consumes the list returned by the API.
-  const listed: any[] = await finance.findCaisses('COMPTABLE' as any);
+  const listed: any[] = await finance.findCaisses('COMPTABLE' as any, await acctId());
   assert.deepEqual(listed.find(row => row.id === acc.savings).moyensAutorises, ['VIREMENT']);
   assert.deepEqual(listed.find(row => row.id === acc.legacyCard).moyensAutorises, ['PAIEMENT_CARTE']);
-  const expenseAccounts: any[] = await finance.listDossierExpenseAccounts('COMPTABLE' as any);
+  const expenseAccounts: any[] = await finance.listDossierExpenseAccounts('COMPTABLE' as any, await acctId());
   // Dossier expenses: physical cash accounts only (active, XOF).
   assert.deepEqual(expenseAccounts.map(row => row.id).sort(), [acc.cash, acc.pettyCash].sort());
   assert.ok(expenseAccounts.every(row => row.type === 'ESPECES'));
@@ -162,7 +163,7 @@ test('PG — idempotence, annulation et dépenses de dossier préservées', asyn
   await prisma.caisse.update({ where: { id: acc.pettyCash }, data: { active: false } });
   await bad(finance.createDossierExpense(dossierId, dto(acc.pettyCash, 100), u.comptable, 'COMPTABLE' as any, randomUUID()), /inactif/);
   assert.equal(await movements(), before, 'nothing written by the refusals');
-  assert.ok(!(await finance.listDossierExpenseAccounts('COMPTABLE' as any) as any[]).some(row => row.id === acc.pettyCash));
+  assert.ok(!(await finance.listDossierExpenseAccounts('COMPTABLE' as any, await acctId()) as any[]).some(row => row.id === acc.pettyCash));
   // Idempotent replay, regular cancellation of a recent cash expense and of a HISTORICAL bank expense.
   const expenseKey = randomUUID();
   const firstExpense: any = await finance.createDossierExpense(dossierId, dto(acc.cash, 100), u.comptable, 'COMPTABLE' as any, expenseKey);

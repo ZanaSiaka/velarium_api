@@ -1,5 +1,4 @@
-import { FinancePermissionService } from '../finance/finance-permission.service';
-import { FinancialDataGuard } from '../../common/guards/financial-data.guard';
+import { FinancialReceiptGuard } from '../../common/guards/financial-data.guard';
 import {
     Module,
 } from '@nestjs/common';
@@ -7,6 +6,7 @@ import {
 import {
     PrismaModule,
 } from '../../prisma/prisma.module';
+import { AuthorizationModule } from '../../common/authorization/authorization.module';
 
 import {
     RecusController,
@@ -19,13 +19,15 @@ import {
 @Module({
     imports: [
         PrismaModule,
+        // PERM-03.3 — central authorization: receipts follow the dossier assignments (secretariat: its own opening-fee receipts only).
+        AuthorizationModule,
     ],
 
     controllers: [
         RecusController,
     ],
 
-    providers: [FinancialDataGuard, FinancePermissionService,
+    providers: [FinancialReceiptGuard,
         RecusService,
     ],
 

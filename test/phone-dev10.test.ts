@@ -59,11 +59,14 @@ function clientFake(stored: Record<string, unknown>) {
   const prisma = {
     client: {
       findUnique: async () => ({ ...stored, dossiers: [] }),
+      findUniqueOrThrow: async () => ({ ...stored, dossiers: [] }),
       create: async ({ data }: any) => { written.create = data; return { id: 'c-new', ...data }; },
       update: async ({ data }: any) => { written.update = data; return { ...stored, ...data }; },
     },
   };
-  const service = new ClientsService(prisma as any, { log: async () => undefined } as any);
+  // PERM-03.2 — authorization double: a principal-like actor (these tests are about phone numbers, not rights).
+  const authorization = { actor: async (id: string) => ({ id, role: 'AVOCAT', isPrincipal: true }), assert: () => undefined, holds: () => true, assertClient: async () => undefined } as any;
+  const service = new ClientsService(prisma as any, { log: async () => undefined } as any, authorization);
   return { service, written };
 }
 
@@ -80,27 +83,27 @@ test('clients : création en E.164, refus d’un numéro invalide ; modification
   assert.equal(written.create, before, 'rien d’écrit pour un numéro invalide');
 
   // Unrelated edit (name) re-sending the unchanged historical number: allowed, number untouched.
-  await service.update('c1', { nom: 'Ancien renommé', telephone: 'tel 07 08' } as any);
+  await service.update('c1', { nom: 'Ancien renommé', telephone: 'tel 07 08' } as any, 'u1');
   assert.equal(written.update.nom, 'Ancien renommé');
   assert.equal(written.update.telephone, undefined, 'le numéro historique n’est pas réécrit');
   // Not sent at all: also untouched.
-  await service.update('c1', { nom: 'Autre nom' } as any);
+  await service.update('c1', { nom: 'Autre nom' } as any, 'u1');
   assert.equal(written.update.telephone, undefined);
   // Deliberate changes.
-  await service.update('c1', { telephone: '+225 05 44 55 66 77' } as any);
+  await service.update('c1', { telephone: '+225 05 44 55 66 77' } as any, 'u1');
   assert.equal(written.update.telephone, '+2250544556677');
-  await service.update('c1', { telephone: '' } as any);
+  await service.update('c1', { telephone: '' } as any, 'u1');
   assert.equal(written.update.telephone, null);
   written.update = undefined;
-  await assert.rejects(service.update('c1', { telephone: '999' } as any), BadRequestException);
+  await assert.rejects(service.update('c1', { telephone: '999' } as any, 'u1'), BadRequestException);
   assert.equal(written.update, undefined);
 });
 
 test('import : numéro valide normalisé en E.164 (national ou international), numéro invalide = ligne rejetée, ligne sans numéro acceptée', async () => {
-  const service = new ClientImportService({} as any);
+  const service = new ClientImportService({} as any, { actor: async () => ({ id: 'u1', role: 'SECRETARIAT', isPrincipal: false }), hasGlobal: () => true } as any);
   const db = { $queryRaw: async () => [], clientImportIdentity: { findMany: async () => [] } };
   const raw = (line: number, telephone: string) => ({ line, issues: [] as string[], cells: { type: 'PARTICULIER', nom: `Client ${line}`, telephone } });
-  const rows = await (service as any).classify([raw(2, '07 08 09 10 11'), raw(3, '+33 6 12 34 56 78'), raw(4, '00123456'), raw(5, '')], db);
+  const rows = await (service as any).classify([raw(2, '07 08 09 10 11'), raw(3, '+33 6 12 34 56 78'), raw(4, '00123456'), raw(5, '')], db, 'u1');
   assert.deepEqual(rows.map((row: any) => [row.status, row.data.telephone]), [['valid', '+2250708091011'], ['valid', '+33612345678'], ['invalid', '00123456'], ['valid', null]]);
   assert.match(rows[2].errors.join(' '), /Numéro de téléphone invalide/);
 });

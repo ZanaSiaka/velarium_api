@@ -13,18 +13,20 @@ import {
     ForbiddenException,
     Injectable,
     NotFoundException,
+    Optional,
 } from '@nestjs/common';
 
 import {
     PrismaService,
 } from '../../prisma/prisma.service';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { Actor, PERMISSIONS, Permission } from '../../common/authorization/permissions';
 
 import {
     ActivityLogService,
 } from '../activity-log/activity-log.service';
 
 import {
-    FinancePermissionService,
 } from './finance-permission.service';
 
 import {
@@ -175,9 +177,20 @@ export class FinanceService {
         private readonly activityLog:
             ActivityLogService,
 
-        private readonly permissions:
-            FinancePermissionService,
+        // PERM-03.4 — central authorization is MANDATORY (fail-closed): no fallback to role-based rights, no implicit privilege.
+        private readonly authorization: AuthorizationService,
     ) { }
+
+    // ============================================================
+    // PERM-03.3 — AUTHORIZATION (actor read from the database; GLOBAL for principal and accountant)
+    // ============================================================
+
+    /** The actor must hold `permission` (any scope). `db` = the transaction when the decision belongs to a write. */
+    private async gate(userId: string | undefined, permission: Permission, db: Prisma.TransactionClient | PrismaService = this.prisma, message = 'Action non autorisée.') {
+        const actor = await this.authorization.actor(userId, db);
+        if (!this.authorization.can(actor, permission)) throw new ForbiddenException(message);
+        return actor;
+    }
 
     // ============================================================
     // HELPERS
@@ -246,13 +259,13 @@ export class FinanceService {
     // pendant la phase de transition.
     // ============================================================
 
-    async findCaisses(role: Role) {
-        this.permissions.require(this.permissions.canViewCaisses(role), 'Consultation des comptes non autorisée.');
+    async findCaisses(role: Role, userId?: string) {
+        await this.gate(userId, PERMISSIONS.FINANCE_ACCOUNT_READ, this.prisma, 'Consultation des comptes non autorisée.');
         return this.prisma.$transaction(async tx => (await readTreasuryAccounts(tx)).map(serializeTreasuryAccount), { isolationLevel: 'RepeatableRead' });
     }
 
-    async findCaisse(id: string, role: Role, db: Prisma.TransactionClient | PrismaService = this.prisma, options?: { movementsLimit?: number }) {
-        this.permissions.require(this.permissions.canViewCaisses(role), 'Consultation des comptes non autorisée.');
+    async findCaisse(id: string, role: Role, db: Prisma.TransactionClient | PrismaService = this.prisma, options?: { movementsLimit?: number }, userId?: string) {
+        await this.gate(userId, PERMISSIONS.FINANCE_ACCOUNT_READ, db, 'Consultation des comptes non autorisée.');
         const read = async (client: Prisma.TransactionClient) => {
             const account = (await readTreasuryAccounts(client, [id]))[0];
             if (!account) throw new NotFoundException('Compte introuvable.');
@@ -362,7 +375,7 @@ export class FinanceService {
      * (it may have been modified, deactivated or deleted since). A replay writes nothing.
      */
     async createCaisse(dto: CreateCaisseDto, userId: string, role: Role, rawKey?: unknown) {
-        this.permissions.require(this.permissions.canCreateCaisse(role), 'Création du compte non autorisée.');
+        await this.gate(userId, PERMISSIONS.FINANCE_ACCOUNT_MANAGE, this.prisma, 'Création du compte non autorisée.');
         const id = idempotentId('account', requireIdempotencyKey(rawKey));
         if (!dto.nom?.trim() || !dto.type) throw new BadRequestException('Nom et type du compte obligatoires.');
         const initial = treasuryAmount(dto.soldeInitial ?? 0, true);
@@ -375,6 +388,8 @@ export class FinanceService {
         };
         const requested = accountRequest(values);
         return treasuryTransaction(this.prisma, async tx => {
+            // PERM-03.3 — re-decided inside the transaction (principal / accountant only).
+            await this.gate(userId, PERMISSIONS.FINANCE_ACCOUNT_MANAGE, tx, 'Création du compte non autorisée.');
             // Replay check BEFORE any write (and before the name/balance rules): a retry after success replays.
             const proofLog = await tx.activityLog.findFirst({ where: { action: 'CAISSE_CREEE', entityType: 'Caisse', entityId: id }, orderBy: { createdAt: 'asc' }, select: { userId: true, metadata: true } });
             const existing = await tx.caisse.findUnique({ where: { id }, select: { id: true } });
@@ -398,8 +413,8 @@ export class FinanceService {
     }
 
     async updateCaisse(id: string, dto: UpdateCaisseDto, userId: string, role: Role) {
-        this.permissions.require(this.permissions.canUpdateCaisse(role), 'Modification du compte non autorisée.');
         return treasuryTransaction(this.prisma, async tx => {
+            await this.gate(userId, PERMISSIONS.FINANCE_ACCOUNT_MANAGE, tx, 'Modification du compte non autorisée.');
             await lockTreasuryAccounts(tx, [id]);
             const current = (await readTreasuryAccounts(tx, [id]))[0];
             if (!current) throw new NotFoundException('Compte introuvable.');
@@ -438,8 +453,8 @@ export class FinanceService {
     }
 
     async deleteCaisse(id: string, userId: string, role: Role) {
-        this.permissions.require(this.permissions.canDeleteCaisse(role), 'Suppression du compte non autorisée.');
         return treasuryTransaction(this.prisma, async tx => {
+            await this.gate(userId, PERMISSIONS.FINANCE_ACCOUNT_MANAGE, tx, 'Suppression du compte non autorisée.');
             await lockTreasuryAccounts(tx, [id]);
             const current = (await readTreasuryAccounts(tx, [id]))[0];
             if (!current) throw new NotFoundException('Compte introuvable.');
@@ -475,17 +490,19 @@ export class FinanceService {
             /** DEV-12 — keyset pagination: ONE PostgreSQL page, counts and totals aggregated by the database. */
             page?: PageQuery;
         },
+        userId?: string,
     ) {
-        this.permissions.require(
-            this.permissions.canViewMouvements(
-                role,
-            ),
-            'Vous n’avez pas les permissions nécessaires pour consulter les mouvements financiers.',
-        );
+        // PERM-03.3 — principal / accountant: every movement; ordinary lawyer: ONLY the movements of his assigned dossiers
+        // (transfers and general expenses carry no dossier and are therefore never returned to him). The scope is part of the
+        // WHERE clause, so lists, counts, pagination and totals can never reach beyond it.
+        let scopeIds: string[] | null = null;
+        const readerActor = await this.authorization.actor(userId);
+        if (!this.authorization.holds(readerActor, PERMISSIONS.FINANCE_MOVEMENT_READ)) throw new ForbiddenException('Vous n’avez pas les permissions nécessaires pour consulter les mouvements financiers.');
+        scopeIds = await this.authorization.financeDossierIds(readerActor, PERMISSIONS.FINANCE_MOVEMENT_READ);
 
         if (options?.statut !== undefined && !['EN_VIGUEUR', 'ANNULE', 'CONTRE_PASSATION'].includes(options.statut)) throw new BadRequestException('Statut de mouvement invalide.');
         if (options?.q !== undefined && (typeof options.q !== 'string' || options.q.length > 100)) throw new BadRequestException('Recherche invalide.');
-        const where: Prisma.MouvementFinanceWhereInput = {};
+        const where: Prisma.MouvementFinanceWhereInput = scopeIds ? { AND: [{ dossierId: { in: scopeIds } }] } : {};
         // UI-02.2.1: the dossier expense projection is not the general movement history.
         // Keep cancelled business expenses, but never classify a payment/provision reversal as an expense.
         const dossierExpenses = !!options?.dossierId && options.type === 'SORTIE' && options.avecTotaux === true;
@@ -720,8 +737,9 @@ export class FinanceService {
     // CREATION MOUVEMENT
     // ============================================================
 
-    async listDossierExpenseAccounts(role: Role) {
-        this.permissions.require(this.permissions.canCreateMouvement(role) && this.permissions.canViewCaisses(role), 'Enregistrement des dépenses non autorisé.');
+    async listDossierExpenseAccounts(role: Role, userId?: string) {
+        const actor = await this.authorization.actor(userId);
+        if (!this.authorization.holds(actor, PERMISSIONS.FINANCE_DOSSIER_EXPENSE_CREATE)) throw new ForbiddenException('Enregistrement des dépenses non autorisé.');
         return this.prisma.caisse.findMany({
             where: { active: true, devise: 'XOF', type: TypeCaisse.ESPECES }, orderBy: { nom: 'asc' },
             select: { id: true, nom: true, type: true },
@@ -747,7 +765,6 @@ export class FinanceService {
     }
 
     async createDossierExpense(dossierId: string, dto: CreateDossierExpenseDto, userId: string, role: Role, requestKey?: string) {
-        this.permissions.require(this.permissions.canCreateMouvement(role) && this.permissions.canViewCaisses(role), 'Enregistrement des dépenses non autorisé.');
         if (!dto || validateSync(Object.assign(new CreateDossierExpenseDto(), dto), { whitelist: true, forbidNonWhitelisted: true }).length ||
             !dto.motif?.trim() || !dto.caisseId?.trim() || !requestKey || !isUUID(requestKey, '4')) {
             throw new BadRequestException('Nature, motif, montant, date, compte et identifiant de demande valides sont requis.');
@@ -761,7 +778,8 @@ export class FinanceService {
         return this.dossierExpenseTransaction(async tx => {
             const actor = await tx.user.findUnique({ where: { id: userId }, select: { active: true, role: true } });
             if (!actor?.active) throw new ForbiddenException('Utilisateur absent ou inactif.');
-            this.permissions.require(this.permissions.canCreateMouvement(actor.role) && this.permissions.canViewCaisses(actor.role), 'Enregistrement des dépenses non autorisé.');
+            // PERM-03.3 — principal, accountant, or a lawyer ASSIGNED to this dossier (404 when he is not); decided in the transaction.
+            await this.authorization.assertFinanceOnDossier(await this.authorization.actor(userId, tx), PERMISSIONS.FINANCE_DOSSIER_EXPENSE_CREATE, dossierId, tx);
             const dossier = await tx.dossier.findUnique({ where: { id: dossierId }, select: { id: true, reference: true } });
             if (!dossier) throw new NotFoundException('Dossier introuvable.');
             const existing = await tx.mouvementFinance.findUnique({ where: { id } });
@@ -790,10 +808,11 @@ export class FinanceService {
      * the same key is refused (409). Rules, locks and audit are those of createMouvement.
      */
     async createManualMouvement(dto: CreateMouvementDto, userId: string, role: Role, rawKey: unknown): Promise<CreatedMouvement> {
-        this.permissions.require(this.permissions.canCreateMouvement(role), 'Vous n’avez pas les permissions nécessaires pour enregistrer un mouvement financier.');
         const id = idempotentId('manual-movement', requireIdempotencyKey(rawKey));
         assertManualMovementRules(dto);
         return treasuryTransaction(this.prisma, async tx => {
+            // PERM-03.3 — manual movements and transfers: principal and accountant only, decided inside the transaction.
+            await this.gate(userId, PERMISSIONS.FINANCE_MOVEMENT_MANUAL, tx, 'Vous n’avez pas les permissions nécessaires pour enregistrer un mouvement financier.');
             // FINANCE F04.7.2d — scalars first, then the relations sequentially (no concurrent relation loads).
             const stored = await tx.mouvementFinance.findUnique({ where: { id } });
             const existing = stored ? { ...stored, ...(await readCreatedMovementRelations(tx, stored)) } : null;
@@ -824,12 +843,16 @@ export class FinanceService {
         movementId?: string,
     ): Promise<CreatedMouvement> {
         const db = tx ?? this.prisma;
-        this.permissions.require(
-            this.permissions.canCreateMouvement(
-                role,
-            ),
-            'Vous n’avez pas les permissions nécessaires pour enregistrer un mouvement financier.',
-        );
+
+        // PERM-03.4 — fail-closed for any DIRECT call (no transaction handed over): internal callers (manual movement, dossier
+        // expense) have already decided inside their own transaction and pass it down.
+        if (!tx) {
+            const actor = await this.authorization.actor(userId);
+            const dossierExpense = dto.type === 'SORTIE' && !!dto.dossierId && this.authorization.holds(actor, PERMISSIONS.FINANCE_DOSSIER_EXPENSE_CREATE);
+            if (!this.authorization.can(actor, PERMISSIONS.FINANCE_MOVEMENT_MANUAL) && !dossierExpense) {
+                throw new ForbiddenException('Vous n’avez pas les permissions nécessaires pour enregistrer un mouvement financier.');
+            }
+        }
 
         // FINANCE F02 — every path of this method is manual (route or dossier expense); business
         // modules write their own movements. Checked before any lock or database read.
@@ -1225,8 +1248,10 @@ export class FinanceService {
     // DASHBOARD
     // ============================================================
 
-    async getDashboard(role: Role) {
-        this.permissions.require(this.permissions.canViewFinance(role) && this.permissions.canViewCaisses(role), 'Consultation du tableau de bord financier non autorisée.');
+    async getDashboard(role: Role, userId?: string) {
+        // PERM-03.3 — global balances and flows: principal and accountant only (the general dashboard is finalised in PERM-03.4).
+        const reader = await this.gate(userId, PERMISSIONS.FINANCE_DASHBOARD_READ, this.prisma, 'Consultation du tableau de bord financier non autorisée.');
+        const financePermissionFlags = await this.permissionsContract(userId, reader);
         return this.prisma.$transaction(async tx => {
             // FINANCE F04.7.2b — ONE transaction connection: every read is sequential (no Promise.all,
             // refused by pg@9), all inside the same RepeatableRead snapshot. The relations of the 10 most
@@ -1272,8 +1297,105 @@ export class FinanceService {
                 totauxParDevise: [...totals].map(([devise, total]) => ({ devise, solde: total.solde.toFixed(2), totalEntrees: total.totalEntrees.toFixed(2), totalSorties: total.totalSorties.toFixed(2) })),
                 nombreCaisses: accounts.length, caisses: accounts.map(serializeTreasuryAccount),
                 derniersMouvements: recent.map(row => ({ ...row, montant: row.montant.toNumber(), montantExact: row.montant.toFixed(2) })),
-                permissions: this.permissions.getFinancePermissions(role),
+                permissions: financePermissionFlags,
             };
         }, { isolationLevel: 'RepeatableRead' });
+    }
+
+    // ============================================================
+    // PERM-03.3 — MINIMAL SELECTORS AND PERMISSION CONTRACT
+    // ============================================================
+
+    /**
+     * Accounts usable for ONE kind of operation, reduced to what the user needs to choose: id, label, type and the compatible
+     * payment methods. NEVER a balance, an institution, an identifier, a holder or any movement. The authorization to ASK is the
+     * one of the operation (payment / provision / dossier expense / opening fee); compatibility and authorization are checked
+     * AGAIN when the operation is recorded.
+     */
+    async selectAccounts(userId: string | undefined, operation: unknown, moyen?: unknown) {
+        const authorization = this.authorization;
+        const actor = await authorization.actor(userId);
+        if (!authorization.can(actor, PERMISSIONS.FINANCE_ACCOUNT_SELECT)) throw new ForbiddenException('Action non autorisée.');
+        const permitted: Record<string, boolean> = {
+            PAIEMENT_FACTURE: authorization.holds(actor, PERMISSIONS.INVOICE_PAYMENT_CREATE),
+            PROVISION: authorization.holds(actor, PERMISSIONS.PROVISION_CREATE),
+            DEPENSE_DOSSIER: authorization.holds(actor, PERMISSIONS.FINANCE_DOSSIER_EXPENSE_CREATE),
+            FRAIS_OUVERTURE_DOSSIER: authorization.can(actor, PERMISSIONS.FINANCE_OPENING_FEE_COLLECT),
+        };
+        if (typeof operation !== 'string' || !(operation in permitted)) throw new BadRequestException('Opération inconnue : PAIEMENT_FACTURE, PROVISION, DEPENSE_DOSSIER ou FRAIS_OUVERTURE_DOSSIER.');
+        if (!permitted[operation]) throw new ForbiddenException('Action non autorisée.');
+        const legacy: MoyenOperationCompte[] = [MoyenOperationCompte.CARTE, MoyenOperationCompte.MOBILE_MONEY];
+        let method: MoyenOperationCompte | undefined;
+        if (moyen !== undefined && moyen !== '') {
+            if (typeof moyen !== 'string' || !Object.values(MoyenOperationCompte).includes(moyen as MoyenOperationCompte) || legacy.includes(moyen as MoyenOperationCompte)) {
+                throw new BadRequestException('Moyen de paiement invalide.');
+            }
+            method = moyen as MoyenOperationCompte;
+        }
+        const where: Prisma.CaisseWhereInput = { active: true, devise: 'XOF' };
+        // DEV-11 — a dossier expense is paid in cash from a physical cash account, always with the method ESPECES.
+        if (operation === 'DEPENSE_DOSSIER') where.type = TypeCaisse.ESPECES;
+        if (method && operation !== 'DEPENSE_DOSSIER') where.moyensOperation = { has: method };
+        const rows = await this.prisma.caisse.findMany({ where, orderBy: { nom: 'asc' }, select: { id: true, nom: true, type: true, moyensOperation: true } });
+        return rows
+            .map(row => ({ id: row.id, libelle: row.nom, nom: row.nom, type: row.type,
+                moyensOperation: operation === 'DEPENSE_DOSSIER' ? [MoyenOperationCompte.ESPECES] : row.moyensOperation.filter(item => !legacy.includes(item)) }))
+            .filter(row => row.moyensOperation.length > 0);
+    }
+
+    /**
+     * Dossiers usable for ONE financial action (invoice, payment, provision, dossier expense): id, reference and client name only.
+     * No legal data, no KYC, no document, no history. Lawyers see only the dossiers where the action is theirs (assigned, or
+     * responsible for invoices); the accountant and the principal see every dossier — for the financial action only.
+     */
+    async selectDossiers(userId: string | undefined, action: unknown, search?: unknown, limit?: unknown) {
+        const authorization = this.authorization;
+        const actor = await authorization.actor(userId);
+        const permissions: Record<string, Permission> = {
+            FACTURE: PERMISSIONS.INVOICE_CREATE, PAIEMENT: PERMISSIONS.INVOICE_PAYMENT_CREATE,
+            PROVISION: PERMISSIONS.PROVISION_CREATE, DEPENSE: PERMISSIONS.FINANCE_DOSSIER_EXPENSE_CREATE,
+        };
+        if (typeof action !== 'string' || !(action in permissions)) throw new BadRequestException('Action inconnue : FACTURE, PAIEMENT, PROVISION ou DEPENSE.');
+        const permission = permissions[action];
+        if (!authorization.holds(actor, permission)) throw new ForbiddenException('Action non autorisée.');
+        if (search !== undefined && (typeof search !== 'string' || search.length > 100)) throw new BadRequestException('Recherche invalide.');
+        const term = typeof search === 'string' ? search.trim() : '';
+        const take = Math.min(Math.max(Number.parseInt(String(limit ?? '20'), 10) || 20, 1), 50);
+        const rows = await this.prisma.dossier.findMany({
+            where: { AND: [authorization.dossierScopeWhere(actor, permission), term ? { OR: [
+                { reference: { contains: term, mode: 'insensitive' } }, { client: { is: { nom: { contains: term, mode: 'insensitive' } } } }] } : {}] },
+            orderBy: { reference: 'asc' }, take, select: { id: true, reference: true, client: { select: { nom: true } } },
+        });
+        return { items: rows.map(row => ({ id: row.id, reference: row.reference, clientNom: row.client.nom })) };
+    }
+
+    /** What the frontend may show for this user, from the database (never from the token). `portee` = scope of the financial access. */
+    async permissionsContract(userId: string | undefined, loaded?: Actor) {
+        const authorization = this.authorization;
+        const actor = loaded ?? await authorization.actor(userId);
+        const holds = (permission: Permission) => authorization.holds(actor, permission);
+        const global = (permission: Permission) => authorization.hasGlobal(actor, permission);
+        const portee = global(PERMISSIONS.FINANCE_ACCOUNT_READ) ? 'GLOBAL'
+            : holds(PERMISSIONS.INVOICE_READ) ? 'DOSSIERS_AFFECTES'
+            : holds(PERMISSIONS.FINANCE_OPENING_RECEIPT_READ) || authorization.can(actor, PERMISSIONS.FINANCE_OPENING_FEE_COLLECT) ? 'FRAIS_OUVERTURE_SEULEMENT' : 'AUCUN';
+        return {
+            portee,
+            canViewFinance: portee !== 'AUCUN' && portee !== 'FRAIS_OUVERTURE_SEULEMENT',
+            canViewCaisses: global(PERMISSIONS.FINANCE_ACCOUNT_READ), canCreateCaisse: global(PERMISSIONS.FINANCE_ACCOUNT_MANAGE),
+            canUpdateCaisse: global(PERMISSIONS.FINANCE_ACCOUNT_MANAGE), canDeleteCaisse: global(PERMISSIONS.FINANCE_ACCOUNT_MANAGE),
+            canViewMouvements: global(PERMISSIONS.FINANCE_MOVEMENT_READ), canViewDossierMouvements: holds(PERMISSIONS.FINANCE_MOVEMENT_READ),
+            canCreateMouvement: global(PERMISSIONS.FINANCE_MOVEMENT_MANUAL), canTransferBetweenAccounts: global(PERMISSIONS.FINANCE_MOVEMENT_MANUAL),
+            canCreateDossierExpense: holds(PERMISSIONS.FINANCE_DOSSIER_EXPENSE_CREATE),
+            canViewInvoices: holds(PERMISSIONS.INVOICE_READ), canCreateInvoice: holds(PERMISSIONS.INVOICE_CREATE),
+            canRecordInvoicePayment: holds(PERMISSIONS.INVOICE_PAYMENT_CREATE),
+            canViewProvisions: holds(PERMISSIONS.PROVISION_READ), canCreateProvision: holds(PERMISSIONS.PROVISION_CREATE),
+            canImputeProvision: global(PERMISSIONS.PROVISION_IMPUTE), canViewReceipts: holds(PERMISSIONS.RECEIPT_READ) || holds(PERMISSIONS.FINANCE_OPENING_RECEIPT_READ),
+            canCancelFinancialOperation: global(PERMISSIONS.FINANCE_CANCEL), canCorrectDisplayRate: global(PERMISSIONS.FINANCE_RATE_CORRECT),
+            canViewPieceJointes: global(PERMISSIONS.FINANCE_ATTACHMENT_READ), canManagePieceJointes: global(PERMISSIONS.FINANCE_ATTACHMENT_MANAGE),
+            canExportFinance: global(PERMISSIONS.FINANCE_EXPORT), canViewDashboard: global(PERMISSIONS.FINANCE_DASHBOARD_READ),
+            canSelectAccounts: holds(PERMISSIONS.FINANCE_ACCOUNT_SELECT), canCollectOpeningFee: authorization.can(actor, PERMISSIONS.FINANCE_OPENING_FEE_COLLECT),
+            // Financial journal: principal + accountant globally, lawyers on their assigned dossiers.
+            canViewAudit: holds(PERMISSIONS.ACTIVITY_LOG_FINANCE_READ),
+        };
     }
 }

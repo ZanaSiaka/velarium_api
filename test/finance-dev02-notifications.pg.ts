@@ -26,6 +26,7 @@ import { NOTIFICATION_EMAIL_POLICY, notificationDeliveryKey } from '../src/modul
 import { CABINET_INFO } from '../src/config/cabinet.config';
 import { BrevoSettings } from '../src/common/mail/brevo-settings';
 import { BrevoSendOutcome, BrevoTransactionalMessage } from '../src/common/mail/brevo-transactional.client';
+import { authzFor } from './helpers/authz';
 
 const prisma = new PrismaService();
 
@@ -51,7 +52,7 @@ const email = new NotificationEmailService(prisma, new FakeSettings(), transport
 let now = new Date();
 email.clock = () => now;
 const notifications = new NotificationsService(prisma, email);
-const tasks = new TasksService(prisma, notifications);
+const tasks = new TasksService(prisma, authzFor(prisma), notifications);
 
 const u = { avocat: '', avocat2: '', juriste: '', comptable: '', inactive: '' };
 let dossierId = '';
@@ -71,6 +72,8 @@ before(async () => {
   Object.assign(u, { avocat: avocat.id, avocat2: avocat2.id, juriste: juriste.id, comptable: comptable.id, inactive: inactive.id });
   const client = await prisma.client.create({ data: { nom: 'Client CONFIDENTIEL SA' } });
   dossierId = (await prisma.dossier.create({ data: { reference: 'DOSSIER-SECRET-042', clientId: client.id, avocatResponsableId: avocat.id, natureAffaire: 'Divorce contentieux', typeDossier: 'CIVIL' } })).id;
+  // PERM-03.2 — a dossier task can only go to someone who already has access to the dossier.
+  await prisma.dossierCollaborateur.create({ data: { dossierId, userId: juriste.id } });
 });
 after(async () => { await prisma.$disconnect(); });
 
@@ -139,7 +142,7 @@ test('PG — aucune notification si l’opération échoue (permission, validati
   assert.equal(await prisma.notification.count(), afterCreation, 'refused operations notify nobody');
   assert.equal(afterCreation, before + 1);
   // A failure INSIDE the transaction (after the task write, while writing the notification) rolls everything back.
-  const failing = new TasksService(prisma, { createInTransaction: async () => { throw new Error('panne'); }, scheduleEmail: () => undefined } as never);
+  const failing = new TasksService(prisma, authzFor(prisma), { createInTransaction: async () => { throw new Error('panne'); }, scheduleEmail: () => undefined } as never);
   const tasksBefore = await prisma.tache.count();
   await assert.rejects(failing.create(dto(u.comptable), u.avocat, 'AVOCAT'), /panne/);
   assert.equal(await prisma.tache.count(), tasksBefore, 'task creation rolled back with the notification');
@@ -224,8 +227,13 @@ test('PG — échec définitif (refus du fournisseur, destinataire inactif, essa
   assert.equal(await notifications.countUnread(u.comptable) > 0, true, 'the in-app notification stays available');
   // Inactive recipient: nothing is sent.
   const sentBefore = transport.sent.length;
-  const toInactive = await create(u.inactive);
-  await email.idle();
+  // PERM-03.4: a task can no longer be assigned to an inactive user; the account is deactivated AFTER the task exists
+  // (notification written without the post-commit hook, then swept) — the recipient is unavailable when the e-mail is due.
+  await prisma.user.update({ where: { id: u.inactive }, data: { active: true } });
+  await prisma.dossierCollaborateur.upsert({ where: { dossierId_userId: { dossierId, userId: u.inactive } }, update: {}, create: { dossierId, userId: u.inactive } });
+  const toInactive = await createQuiet(u.inactive);
+  await prisma.user.update({ where: { id: u.inactive }, data: { active: false } });
+  await email.processDue();
   row = (await notifsOf(toInactive.id))[0];
   assert.deepEqual([row.emailStatut, row.emailDernierCode], ['ECHEC', 'DESTINATAIRE_INDISPONIBLE']);
   assert.equal(transport.sent.length, sentBefore, 'no e-mail to an inactive account');
@@ -278,7 +286,7 @@ test('PG — résultat incertain : doublon Brevo = envoyé ; reprises bornées �
 // Notifications written WITHOUT the post-commit hook: isolates the claiming (lease) from the immediate attempt.
 const quiet = new NotificationsService(prisma);
 quiet.clock = () => now;
-const quietTasks = new TasksService(prisma, quiet);
+const quietTasks = new TasksService(prisma, authzFor(prisma), quiet);
 const createQuiet = (assigneAId: string) => quietTasks.create(dto(assigneAId), u.avocat, 'AVOCAT') as Promise<any>;
 
 test('PG — envoyeurs concurrents : une seule réservation (bail), reprise après expiration du bail avec la même clé', async () => {
@@ -370,7 +378,8 @@ test('PG — non-régression des tâches : droits de lecture et de réassignatio
   assert.ok((await tasks.findAll(u.juriste, 'JURISTE')).some((row: any) => row.id === task.id));
   assert.equal((await tasks.findAll(u.comptable, 'COMPTABLE')).some((row: any) => row.id === task.id), false, 'a non-lawyer still sees only their own tasks');
   assert.ok((await tasks.findAll(u.avocat, 'AVOCAT')).some((row: any) => row.id === task.id));
-  await assert.rejects(tasks.findOne(task.id, u.comptable, 'COMPTABLE'), ForbiddenException);
+  // PERM-03.2 — a task outside the reader's scope is not revealed: 404 (was 403).
+  await assert.rejects(tasks.findOne(task.id, u.comptable, 'COMPTABLE'), NotFoundException);
   const done = await tasks.updateStatus(task.id, 'EN_COURS', u.juriste, 'JURISTE') as any;
   assert.equal(done.statut, 'EN_COURS');
   assert.equal((await notifsOf(task.id)).length, 1, 'a status change never notifies');

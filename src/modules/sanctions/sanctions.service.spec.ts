@@ -1,9 +1,10 @@
-import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '../../../test/helpers/spec';
+import { specAuthorization } from '../../../test/helpers/spec-authorization';
+import { BadRequestException, ConflictException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { ActionSanction as Action, EtatMesureSanction as Etat, QualificationSanction as Qualification, NaturePersonneSuivie as Nature } from '../../../generated/prisma/client';
 import { SanctionsService, MEASURE_TRANSITIONS } from './sanctions.service';
 import { sanctionsFixture } from './sanctions.fixtures';
 
-jest.mock('../../prisma/prisma.service', () => ({ PrismaService: class {} }));
 const basic = { type: 'DISCIPLINAIRE', source: 'Décision officielle vérifiée', description: 'Description factuelle', autorite: 'Autorité', referenceDecision: 'DEC-01', dateDecision: '2026-09-01', dateDebut: '2026-10-01', dateFin: '2026-12-31' };
 const pdf = { buffer: Buffer.from('%PDF-1.7\njustificatif test'), size: Buffer.byteLength('%PDF-1.7\njustificatif test'), mimetype: 'application/pdf' };
 const motif = 'Vérification documentée du changement';
@@ -12,7 +13,7 @@ describe('P3.1 sanctions business rules and atomicity (mocks only)', () => {
   let f: ReturnType<typeof sanctionsFixture>, service: SanctionsService;
   beforeAll(() => { jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] }); jest.setSystemTime(new Date('2026-10-28T12:00:00Z')); });
   afterAll(() => jest.useRealTimers());
-  beforeEach(() => { f = sanctionsFixture(); service = new SanctionsService(f.db, f.storage); });
+  beforeEach(() => { f = sanctionsFixture(); service = new SanctionsService(f.db, f.storage, specAuthorization(f.db, 'avocat')); });
   async function person(established = true, clientId?: string) {
     return service.createPersonne('avocat', { nature: Nature.PHYSIQUE, nom: 'Homonyme', clientId, identiteEtablie: established,
       ...(established ? { identifiantType: 'IDENTIFIANT_VERIFIE', identifiantValeur: 'ID-01', justificationIdentite: 'Identité vérifiée manuellement par source fiable.' } : {}) });
@@ -40,7 +41,8 @@ describe('P3.1 sanctions business rules and atomicity (mocks only)', () => {
   });
   it('rechecks the active lawyer inside the mutation transaction', async () => {
     f.db.user.findUnique.mockResolvedValueOnce(f.user).mockResolvedValueOnce({ ...f.user, active: false });
-    await expect(person()).rejects.toThrow(ForbiddenException);
+    // A deactivated account is an authentication failure (401) when re-read by the central authorization.
+    await expect(person()).rejects.toThrow(UnauthorizedException);
     expect(f.state().people).toEqual([]);
   });
   it('never deduplicates homonyms or links a client by name', async () => {

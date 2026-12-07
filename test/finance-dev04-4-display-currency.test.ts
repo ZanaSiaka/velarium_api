@@ -10,6 +10,7 @@ import { Prisma } from '../generated/prisma/client';
 import { displayEquivalent, displaySetting, parseDisplayRate, sameDisplay, serializeDisplay } from '../src/modules/factures/facture-display-currency';
 import { CorrectionTauxAffichageDto, CreateFactureDto } from '../src/modules/factures/dto/create-facture.dto';
 import { FacturesService } from '../src/modules/factures/factures.service';
+import { authzFor } from './helpers/authz';
 
 const bad = (fn: () => unknown) => assert.throws(fn, BadRequestException);
 const D = (v: string) => new Prisma.Decimal(v);
@@ -97,7 +98,7 @@ test('DTO de correction — devise obligatoire (null = retrait), motif 5 à 500 
 test('service — contrôles avant toute écriture : clé, couple, retrait sans taux, motif, permission absente', async () => {
   let touched = 0;
   const prisma = new Proxy({}, { get: () => { touched++; throw new Error('database must not be reached'); } }) as any;
-  const service = new FacturesService(prisma, { log: async () => undefined } as any);
+  const service = new FacturesService(prisma, { log: async () => undefined } as any, authzFor(prisma));
   const key = '9b2f0c1e-3a4d-4b5c-8d6e-7f8091a2b3c4';
   const ok = { deviseAffichage: 'EUR', tauxAffichage: '656', motif: 'Taux BCEAO du jour' } as any;
   await assert.rejects(service.corrigerTauxAffichage('f', ok, 'u', undefined), BadRequestException, 'clé obligatoire');

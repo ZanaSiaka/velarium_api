@@ -17,6 +17,8 @@ Date : 19 novembre 2026. Document de procédure. **Aucune désignation, aucun tr
 
 ## 2. Désignation initiale — PRÉPARÉ
 
+> **Base vierge** (premier déploiement, aucun compte) : utiliser la commande `npm run bootstrap:principal` ([procédure](deploy/bootstrap-principal.md)). Le script ci-dessous reste la voie pour désigner un compte **déjà existant**.
+
 Script : `docs/sql/auth-02-5/04-designate-principal.psql` (requiert `psql`, à cause des méta-commandes `\if`, `\gset` et `\prompt`).
 
 ### 2.1 Préconditions (toutes obligatoires)

@@ -16,7 +16,6 @@ import { randomUUID } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
@@ -26,19 +25,21 @@ import { ProvisionsService } from '../src/modules/provisions/provisions.service'
 import { DashboardService } from '../src/modules/dashboard/dashboard.service';
 import { DossiersService } from '../src/modules/dossiers/dossiers.service';
 import { ClientsService } from '../src/modules/clients/clients.service';
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 const PARALLEL = 8;
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions, financePermissions);
-const finance = new FinanceService(prisma, activityLog, financePermissions);
-const factures = new FacturesService(prisma, activityLog);
-const provisions = new ProvisionsService(prisma, financePermissions, cancellationPermissions);
-const dashboard = new DashboardService(prisma, financePermissions);
-const dossiers = new DossiersService(prisma, activityLog, financePermissions);
-const clients = new ClientsService(prisma, activityLog);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const finance = new FinanceService(prisma, activityLog, authzFor(prisma));
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, cancellationPermissions, authzFor(prisma));
+const dashboard = new DashboardService(prisma, authzFor(prisma));
+const dossiers = new DossiersService(prisma, activityLog, authzFor(prisma));
+const clients = new ClientsService(prisma, activityLog, authzFor(prisma));
 
 const u = { comptable: '', principal: '', avocat: '' };
 let clientId = '';
@@ -60,7 +61,7 @@ const withdraw = (provisionId: string, imputationId: string, actor = u.comptable
 const cancel = (provisionId: string, actor = u.comptable) =>
   cancellations.cancel({ cible: 'PROVISION', cibleId: provisionId, motif: MOTIF } as any, actor, randomUUID()) as Promise<any>;
 const movementOf = async (provisionId: string) => (await prisma.provision.findUniqueOrThrow({ where: { id: provisionId } })).mouvementFinanceId!;
-const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any)).soldeExact;
+const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact;
 const codeOf = (r: PromiseSettledResult<unknown>) => (r.status === 'rejected' ? (r.reason as any)?.getResponse?.()?.code : undefined);
 const json = (value: unknown) => JSON.parse(JSON.stringify(value));
 
@@ -401,12 +402,12 @@ test('PG — lectures financières : imputation retirée exclue partout (provisi
   const snapshot = async () => ({
     movements: await prisma.mouvementFinance.count(), balance: await balance(bank),
     receipts: json(await prisma.recuEncaissement.findMany({ where: { dossierId: dossier }, orderBy: { numero: 'asc' } })),
-    dossier: (await dossiers.getLivrePaiements(dossier, 'COMPTABLE' as any) as any),
-    client: (await clients.getLivrePaiements(ownClient) as any),
-    dashboard: (await dashboard.getSummary('COMPTABLE' as any, '2026-01-01', day) as any),
+    dossier: (await dossiers.getLivrePaiements(dossier, 'COMPTABLE' as any, await acctId()) as any),
+    client: (await clients.getLivrePaiements(ownClient, {}, u.principal) as any),
+    dashboard: (await dashboard.getSummary(await acctId(), '2026-01-01', day) as any),
   });
   const s0 = await snapshot();
-  assert.equal((await factures.findOne(facA) as any).statut, 'PARTIELLEMENT_PAYEE');
+  assert.equal((await factures.findOne(facA, await acctId()) as any).statut, 'PARTIELLEMENT_PAYEE');
 
   const out = await withdraw(p, impA.id);
   // F04.5d.2 contract (was factureMiseAJour.statut / montantImpute / montantDisponible).
@@ -416,10 +417,10 @@ test('PG — lectures financières : imputation retirée exclue partout (provisi
   assert.deepEqual([s1.movements, s1.balance], [s0.movements, s0.balance]);
   assert.deepEqual(s1.receipts, s0.receipts);
   // Provision: active amount down, available up; only the active imputation is listed for calculations.
-  const listed: any = (await provisions.findAll(dossier)).find((row: any) => row.id === p);
+  const listed: any = (await provisions.findAll(dossier, await acctId())).find((row: any) => row.id === p);
   assert.deepEqual([listed.montantImpute, listed.montantDisponible, listed.lectureFinanciere.mode, listed.imputations.map((row: any) => row.id)], [200, 800, 'IMPUTATIONS', [impB.id]]);
   // Invoice A: settled 300 (payment only), remaining 880; invoice B unchanged.
-  const a: any = await factures.findOne(facA);
+  const a: any = await factures.findOne(facA, await acctId());
   assert.deepEqual([a.montants.totalImputationsProvision, a.montants.totalPaiements, a.montants.totalRegle, a.montants.solde, a.statut, a.imputationsProvision.length],
     ['0.00', '300.00', '300.00', '880.00', 'PARTIELLEMENT_PAYEE', 0]);
   assert.deepEqual(json(a.imputationsProvisionRetirees).map((row: any) => Object.keys(row).sort()),
@@ -428,7 +429,7 @@ test('PG — lectures financières : imputation retirée exclue partout (provisi
   assert.deepEqual([history.id, history.montantExact, history.facture.id, history.provision.id, history.auteurInitial.id, history.retrait.auteur.id, history.retrait.motif],
     [impA.id, '500.00', facA, p, u.comptable, u.comptable, MOTIF_RETRAIT]);
   assert.ok(!('retraitId' in history) && !('email' in history.auteurInitial) && !('email' in history.retrait.auteur));
-  const b: any = await factures.findOne(facB);
+  const b: any = await factures.findOne(facB, await acctId());
   assert.deepEqual([b.montants.totalRegle, b.imputationsProvisionRetirees.length], ['200.00', 0]);
   // Dossier ledger: active totals, real ids, separate history; cash received unchanged.
   const m0 = s0.dossier.consolidation.montants, m1 = s1.dossier.consolidation.montants;
@@ -446,16 +447,16 @@ test('PG — lectures financières : imputation retirée exclue partout (provisi
 
   // No double counting after a new imputation on the same invoice (new row, the old one stays history).
   const again = await impute(p, facA, 300);
-  const a2: any = await factures.findOne(facA);
+  const a2: any = await factures.findOne(facA, await acctId());
   assert.deepEqual([a2.montants.totalImputationsProvision, a2.montants.totalRegle, a2.imputationsProvisionRetirees.length], ['300.00', '600.00', 1]);
-  const listed2: any = (await provisions.findAll(dossier)).find((row: any) => row.id === p);
+  const listed2: any = (await provisions.findAll(dossier, await acctId())).find((row: any) => row.id === p);
   assert.deepEqual([listed2.montantImpute, listed2.montantDisponible, listed2.imputations.map((row: any) => row.id).sort()], [500, 500, [impB.id, again.id].sort()]);
 
   // A provision whose imputations are all withdrawn: back to NON_AFFECTEE, cancellable.
   const q = await newProvision(dossier, 400);
   const qImp = await impute(q, facB, 100);
   await withdraw(q, qImp.id);
-  const qListed: any = (await provisions.findAll(dossier)).find((row: any) => row.id === q);
+  const qListed: any = (await provisions.findAll(dossier, await acctId())).find((row: any) => row.id === q);
   assert.deepEqual([qListed.montantImpute, qListed.montantDisponible, qListed.lectureFinanciere.mode, qListed.imputations.length], [0, 400, 'NON_AFFECTEE', 0]);
   const ap: any = await cancellations.preview('PROVISION', q, u.comptable);
   assert.deepEqual([ap.peutAnnuler, ap.provision.imputations], [true, []]);

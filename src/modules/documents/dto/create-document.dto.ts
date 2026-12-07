@@ -28,6 +28,8 @@ export class CreateDocumentDto {
   @IsNotEmpty()
   uploadToken: string;
 
+  // PERM-03.2 — accepted for compatibility but ignored: every document is internal to the firm (access = assignment).
+  @IsOptional()
   @IsEnum(DocumentVisibilite)
-  visibilite: DocumentVisibilite;
+  visibilite?: DocumentVisibilite;
 }

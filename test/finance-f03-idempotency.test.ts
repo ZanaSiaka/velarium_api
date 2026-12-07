@@ -9,11 +9,11 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client';
 import { FinanceService } from '../src/modules/finance/finance.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { ProvisionsService } from '../src/modules/provisions/provisions.service';
 import { INVOICE_TREE_SQL, PROVISION_RESULT_SQL } from '../src/common/finance/billing-tree-read';
 import { FacturesService } from '../src/modules/factures/factures.service';
 import { IDEMPOTENCY_CONFLICT_MESSAGE, IDEMPOTENCY_KEY_REQUIRED_MESSAGE } from '../src/common/finance/idempotency';
+import { authzFor } from './helpers/authz';
 
 const D = (value: string | number) => new Prisma.Decimal(value);
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -116,6 +116,9 @@ function makePrisma(store: Store) {
     return new Proxy({ $queryRaw: async () => [], $queryRawUnsafe } as any, { get: (target, prop: string) => prop in target ? target[prop] : api(prop) });
   };
   return {
+    // PERM-03.4: the actor is read from the (fake) database on the global client too.
+    user: { findUnique: async ({ where }: { where: { id: string } }) => store.table('user').get(where.id) ?? null },
+    invitationAuthority: { findUnique: async () => null },
     async $transaction(work: (tx: any) => Promise<unknown>) {
       const token = `tx-${++txSeq}`;
       const staged = new Map<string, Map<string, Row>>();
@@ -139,23 +142,24 @@ function seed(store: Store) {
   store.table('caisse').set('acc-b', { ...store.table('caisse').get('acc-a'), id: 'acc-b', nom: 'Caisse' });
   // DEV-11 — dossier expenses are paid from a physical cash account only.
   store.table('caisse').set('acc-cash', { ...store.table('caisse').get('acc-a'), id: 'acc-cash', nom: 'Caisse espèces', type: 'ESPECES', moyensOperation: ['ESPECES'] });
-  store.table('dossier').set('dos-1', { id: 'dos-1', reference: 'D-001', clientId: 'cli-1', client: { id: 'cli-1', nom: 'Client' } });
+  store.table('dossier').set('dos-1', { id: 'dos-1', reference: 'D-001', clientId: 'cli-1', client: { id: 'cli-1', nom: 'Client' }, avocatResponsableId: 'u1', collaborateurs: [] });
   // FINANCE F04.7.2d — the authors referenced by the movements (a foreign key in the real database): the
   // relations of a created movement are now read after the write instead of being returned by the fake include.
   for (const id of ['u1', 'u2']) store.table('user').set(id, { id, name: 'U', email: 'u@test', active: true, role: 'COMPTABLE' });
+  store.table('user').set('u3', { id: 'u3', name: 'J', email: 'j@test', active: true, role: 'JURISTE' });
 }
 
 function services(store: Store) {
   const prisma: any = makePrisma(store);
   const activityLog: any = { log: async (entry: Row, tx?: any) => (tx ?? prisma).activityLog?.create
     ? (tx).activityLog.create({ data: entry }) : undefined };
-  return { prisma, finance: new FinanceService(prisma, activityLog, new FinancePermissionService()),
-    provisions: new ProvisionsService(prisma, new FinancePermissionService(), {} as any), factures: new FacturesService(prisma, activityLog) };
+  return { prisma, finance: new FinanceService(prisma, activityLog, authzFor(prisma)),
+    provisions: new ProvisionsService(prisma, {} as any, authzFor(prisma)), factures: new FacturesService(prisma, activityLog, authzFor(prisma)) };
 }
 
 const entry = (over: Row = {}) => ({ type: 'ENTREE', montant: 150, categorie: 'DEPOT', caisseId: 'acc-a', moyenPaiement: 'VIREMENT', source: 'AUTRE', sourceLibelle: 'Apport', date: '2026-11-20', ...over }) as any;
 const isConflict = (e: any) => e?.getStatus?.() === 409 && e.message === IDEMPOTENCY_CONFLICT_MESSAGE;
-const balance = async (finance: FinanceService, id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any, undefined as any)).soldeExact;
+const balance = async (finance: FinanceService, id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any, undefined as any, undefined, 'u1')).soldeExact;
 
 // ---------------------------------------------------------------- manual movement
 test('Mouvement manuel : deux soumissions identiques → une seule écriture, même résultat', async () => {
@@ -196,7 +200,7 @@ test('Mouvement manuel : nouvelle tentative après réponse perdue (erreur rése
 test('Mouvement manuel : échec en cours de transaction → rien n’est conservé, la même clé reste utilisable', async () => {
   const store = new Store(); seed(store); const key = randomUUID();
   const { prisma } = services(store);
-  const failing = new FinanceService(prisma, { log: async () => { throw new Error('audit indisponible'); } } as any, new FinancePermissionService());
+  const failing = new FinanceService(prisma, { log: async () => { throw new Error('audit indisponible'); } } as any, authzFor(prisma));
   await assert.rejects(failing.createManualMouvement(entry(), 'u1', 'COMPTABLE' as any, key), /audit indisponible/);
   assert.equal(store.count('mouvementFinance'), 0);
   const ok = await services(store).finance.createManualMouvement(entry(), 'u1', 'COMPTABLE' as any, key);
@@ -215,7 +219,7 @@ test('Mouvement manuel : refus de validation ou de solde → rien n’est enregi
 
 test('Mouvement manuel : permission refusée (403) avant tout accès ; clé absente ou invalide → 400', async () => {
   const store = new Store(); seed(store); const { finance } = services(store);
-  await assert.rejects(finance.createManualMouvement(entry(), 'u1', 'JURISTE' as any, randomUUID()), (e: any) => e.getStatus() === 403);
+  await assert.rejects(finance.createManualMouvement(entry(), 'u3', 'JURISTE' as any, randomUUID()), (e: any) => e.getStatus() === 403);
   for (const bad of [undefined, '', 'abc', '3f1c2b8e-4a5d-1e6f-9a7b-1c2d3e4f5a6b']) {
     await assert.rejects(finance.createManualMouvement(entry(), 'u1', 'COMPTABLE' as any, bad), (e: any) => e.getStatus() === 400 && e.message === IDEMPOTENCY_KEY_REQUIRED_MESSAGE);
   }

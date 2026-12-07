@@ -99,8 +99,10 @@ function cronHarness() {
   const controller = new InternalCronController(
     { processDue: async () => { calls.notifications += 1; if (release === undefined) return 3; await new Promise<void>((resolve) => { release = resolve; }); return 0; } } as any,
     { run: async (signal: AbortSignal, options: any) => { calls.invitations.push({ aborted: signal.aborted, options }); } } as any,
-    { purgeExpiredUserContractUploads: async (age: number) => { calls.contracts += 1; assert.equal(age, 3_600_000); return 2; } } as any,
+    { purgeExpiredUserContractUploads: async (age: number) => { calls.contracts += 1; assert.equal(age, 3_600_000); return 2; },
+      purgeAbandonedUserPieces: async (age: number) => { assert.equal(age, 24 * 3_600_000); return 4; } } as any,
     { purgeExpiredUploads: async (age: number) => { calls.sanctions += 1; assert.equal(age, 3_600_000); return 1; } } as any,
+    {} as any,
   );
   return { controller, calls, hold: () => { release = () => undefined; }, getRelease: () => release };
 }
@@ -113,7 +115,7 @@ test('endpoints planifiés : publics pour le JWT mais protégés par CRON_SECRET
   const { controller, calls } = cronHarness();
   assert.deepEqual(await controller.notificationsPass(), { processed: 3 });
   assert.equal(calls.notifications, 1, 'une seule passe');
-  assert.deepEqual(await controller.maintenancePass(), { contrats: 2, sanctions: 1 });
+  assert.deepEqual(await controller.maintenancePass(), { contrats: 2, sanctions: 1, pieces: 4 });
   await withEnv({ INVITATION_DELIVERY_WORKER_ENABLED: undefined }, () => assert.throws(() => controller.invitationsPass(), ServiceUnavailableException));
   assert.equal(calls.invitations.length, 0, 'aucune invitation traitée sans activation');
   await withEnv({ INVITATION_DELIVERY_WORKER_ENABLED: 'true' }, async () => {
@@ -130,7 +132,7 @@ test('endpoints planifiés : publics pour le JWT mais protégés par CRON_SECRET
   }
   // Overlap in the same instance is refused (rows are also claimed with leases: another instance cannot take the same ones).
   let resolve!: () => void;
-  const slow = new InternalCronController({ processDue: () => new Promise<number>((done) => { resolve = () => done(1); }) } as any, {} as any, {} as any, {} as any);
+  const slow = new InternalCronController({ processDue: () => new Promise<number>((done) => { resolve = () => done(1); }) } as any, {} as any, {} as any, {} as any, {} as any);
   const first = slow.notificationsPass();
   assert.deepEqual(await slow.notificationsPass(), { skipped: true });
   resolve();
@@ -190,7 +192,9 @@ function sanctionsHarness() {
   };
   const recorded: any[] = [];
   const db: any = { user: { findUnique: async () => ({ id: 'avocat', role: 'AVOCAT', active: true }) } };
-  const service = new SanctionsService(db, storage) as any;
+  // PERM-03.2 — authorization double: principal-like actor (this suite is about the upload flow, not the scoping).
+  const authorization = { actor: async () => ({ id: 'avocat', role: 'AVOCAT', isPrincipal: true }), hasGlobal: () => true, holds: () => true, can: () => true, assert: () => undefined } as any;
+  const service = new SanctionsService(db, storage, authorization) as any;
   service.signal = async () => ({ id: 'sig1', version: 3, personneId: 'p1' });
   service.save = async () => ({ version: 4 });
   service.history = async () => undefined;

@@ -1,3 +1,4 @@
+import { jest } from '../../../test/helpers/spec';
 import { createHash } from 'crypto';
 import { EtatMesureSanction as Etat, QualificationSanction as Qualification } from '../../../generated/prisma/client';
 
@@ -20,8 +21,9 @@ export function sanctionsFixture() {
   });
   const db: any = {
     user: { findUnique: jest.fn(async () => ({ ...user })) },
-    client: { findUnique: jest.fn(async ({ where }) => where.id === 'client' ? { id: 'client', type: 'PARTICULIER' } : null) },
-    dossier: { findUnique: jest.fn(async ({ where }) => where.id === 'dossier' ? { id: 'dossier', clientId: 'client' } : null) },
+    client: { findUnique: jest.fn(async ({ where }) => where.id === 'client' ? { id: 'client', type: 'PARTICULIER' } : null),
+      findFirst: jest.fn(async ({ where }) => where.AND[0].id === 'client' ? { id: 'client' } : null) },
+    dossier: { findUnique: jest.fn(async ({ where }) => where.id === 'dossier' ? { id: 'dossier', clientId: 'client', avocatResponsableId: 'avocat', collaborateurs: [] } : null) },
     personneSuivie: { create: create('people', { version: 1 }), findUnique: find('people'), findMany: all('people'), count: jest.fn(async () => state.people.length), updateMany: update('people') },
     signalementSanction: { create: create('signals', { version: 1, qualification: Qualification.A_VERIFIER, etatMesure: Etat.NON_DETERMINE }), findUnique: find('signals'), findFirst: find('signals'), findMany: all('signals'), count: jest.fn(async () => state.signals.length), updateMany: update('signals') },
     sanctionHistorique: { create: create('history'), findMany: all('history') },

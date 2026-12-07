@@ -139,6 +139,8 @@ function renderDossierAssigned(variables: NotificationEmailVariables, context: N
 const RENDERERS: Readonly<Record<TypeNotification, (variables: NotificationEmailVariables, context: NotificationEmailContext) => RenderedNotificationEmail>> = {
   TACHE_ASSIGNEE: renderTaskAssigned,
   DOSSIER_ASSIGNE: renderDossierAssigned,
+  // PERM-03.4 — in-app only: this notification is created WITHOUT an e-mail payload, so this renderer is never reached.
+  TACHE_REAFFECTATION_REQUISE: () => { throw new TypeError('This notification type has no e-mail.'); },
 };
 
 export function renderNotificationEmail(type: TypeNotification, variables: NotificationEmailVariables, context: NotificationEmailContext): RenderedNotificationEmail {

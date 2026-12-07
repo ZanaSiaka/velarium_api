@@ -10,6 +10,7 @@ import { idempotentId } from '../src/common/finance/idempotency';
 import { ContextImputation, ContextInvoice, ContextProvision, imputationCreationAnalysis, imputationWithdrawalAnalysis, WITHDRAWAL_CONSEQUENCES } from '../src/common/finance/imputation-context';
 import { ProvisionsController } from '../src/modules/provisions/provisions.controller';
 import { ProvisionsService, withdrawalReason } from '../src/modules/provisions/provisions.service';
+import { authzFor } from './helpers/authz';
 
 const cash = (over: Record<string, unknown> = {}) => ({ id: 'mvt-p1', montant: '1000.00', type: 'ENTREE', source: 'PROVISION', dossierId: 'dos-1',
   caisse: { devise: 'XOF' }, paiement: null, provision: { id: 'p1' }, fraisOuvertureDossier: null, contrePassation: null, ...over }) as any;
@@ -117,7 +118,7 @@ test('Routes : GET …/retrait/apercu, POST …/retrait (clé + corps), POST …
 
 test('Refus avant tout accès à la base : clé absente ou invalide (création et retrait), motif invalide, auteur absent', async () => {
   const untouchable = new Proxy({}, { get: () => { throw new Error('the database must not be reached'); } }) as any;
-  const service = new ProvisionsService(untouchable, untouchable, untouchable);
+  const service = new ProvisionsService(untouchable, untouchable, authzFor(untouchable));
   await assert.rejects(service.createImputation('p1', { factureId: 'f1', montant: 10 } as any, 'u1', undefined), (e: any) => e.getStatus() === 400);
   await assert.rejects(service.createImputation('p1', { factureId: 'f1', montant: 10 } as any, 'u1', 'pas-une-cle'), (e: any) => e.getStatus() === 400);
   await assert.rejects(service.withdrawImputation('p1', 'i1', 'u1', { motif: 'Motif valide du retrait' }, undefined), (e: any) => e.getStatus() === 400);

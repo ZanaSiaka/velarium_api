@@ -21,7 +21,6 @@ import { createInstrumentedPool, measure as measureStatements } from './helpers/
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Prisma, PrismaClient } from '../generated/prisma/client';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import {
   FinanceCancellationService,
@@ -42,35 +41,20 @@ import {
   readPaymentCancellationContext,
 } from '../src/common/finance/payment-cancellation-context';
 
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 // Instrumented pool (FINANCE F04.7.2d: shared helper). Every statement is counted exactly once, including
 // the statements sent outside a transaction through Pool.query (callback form), which the first local version
 // of this suite did not count; overlaps = statements sent while the same client is still busy (pg@9 refuses them).
 const instrumented = createInstrumentedPool(process.env.DATABASE_URL);
 const prisma = new PrismaClient({ adapter: new PrismaPg(instrumented.pool) });
 const activityLog = new ActivityLogService(prisma as any);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(
-  prisma as any,
-  financePermissions,
-  new InvitationAuthorizationService(prisma as any),
-);
-const cancellations = new FinanceCancellationService(
-  prisma as any,
-  activityLog,
-  cancellationPermissions,
-  financePermissions,
-);
-const finance = new FinanceService(
-  prisma as any,
-  activityLog,
-  financePermissions,
-);
-const factures = new FacturesService(prisma as any, activityLog);
-const provisions = new ProvisionsService(
-  prisma as any,
-  financePermissions,
-  cancellationPermissions,
-);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma as any, authzFor(prisma as any));
+const cancellations = new FinanceCancellationService(prisma as any, activityLog, cancellationPermissions);
+const finance = new FinanceService(prisma as any, activityLog, authzFor(prisma as any));
+const factures = new FacturesService(prisma as any, activityLog, authzFor(prisma as any));
+const provisions = new ProvisionsService(prisma as any, cancellationPermissions, authzFor(prisma as any));
 
 const u = { comptable: '', principal: '', avocat: '' };
 let clientId = '';
@@ -763,7 +747,7 @@ test('Concurrence : annulation simultanée avec un nouveau règlement et avec un
         ) || (r.reason as any)?.getStatus?.() === 409,
         String((r.reason as any)?.message),
       );
-  const invoice: any = await factures.findOne(f);
+  const invoice: any = await factures.findOne(f, await acctId());
   const recomputed = readInvoiceBalance(
     (await prisma.facture.findUniqueOrThrow({
       where: { id: f },
@@ -827,7 +811,7 @@ test('Échec transactionnel simulé (journal en échec) → aucune écriture par
     fee: await prisma.fraisOuvertureDossier.findFirst({
       where: { factureId: f },
     }),
-    balance: (await finance.findCaisse(bank, 'COMPTABLE' as any)).soldeExact,
+    balance: (await finance.findCaisse(bank, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact,
   });
   const failingLog = new ActivityLogService(prisma as any);
   // The transaction client is forwarded: every journal write stays INSIDE the cancellation transaction.
@@ -836,12 +820,7 @@ test('Échec transactionnel simulé (journal en échec) → aucune écriture par
       throw new Error('journal indisponible');
     return activityLog.log(params, db);
   }) as any;
-  const failing = new FinanceCancellationService(
-    prisma as any,
-    failingLog,
-    cancellationPermissions,
-    financePermissions,
-  );
+  const failing = new FinanceCancellationService(prisma as any, failingLog, cancellationPermissions);
   await assert.rejects(
     failing.cancel(
       { cible: 'PAIEMENT', cibleId: target, motif: MOTIF } as any,
@@ -855,7 +834,7 @@ test('Échec transactionnel simulé (journal en échec) → aucune écriture par
     fee: await prisma.fraisOuvertureDossier.findFirst({
       where: { factureId: f },
     }),
-    balance: (await finance.findCaisse(bank, 'COMPTABLE' as any)).soldeExact,
+    balance: (await finance.findCaisse(bank, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact,
   });
   assert.deepEqual(afterState, before);
   assert.equal(

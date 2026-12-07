@@ -1,10 +1,11 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '../../../../test/helpers/spec';
+import { specAuthorization } from '../../../../test/helpers/spec-authorization';
 import { BadRequestException, ConflictException, ForbiddenException, GoneException, ServiceUnavailableException } from '@nestjs/common';
 import { ClientImportService } from './client-import.service';
 import { upload } from './client-import.fixtures';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 
-jest.mock('../../../prisma/prisma.service', () => ({ PrismaService: class {} }));
 
 describe('client import preview and atomic confirmation', () => {
   let service: ClientImportService, db: any, state: any;
@@ -16,7 +17,7 @@ describe('client import preview and atomic confirmation', () => {
     role = 'AVOCAT'; active = true;
     state = { clients: [], batches: [], identities: [], logs: [] };
     db = {
-      user: { findUnique: jest.fn(async () => ({ role, active })) },
+      user: { findUnique: jest.fn(async () => ({ id: 'owner', role, active })) },
       $queryRaw: jest.fn(async (query) => Array.isArray(query) ? [] : state.clients),
       client: { createManyAndReturn: jest.fn(async ({ data }) => {
         const clients = data.map((row, n) => ({ ...row, id: 'client-' + (state.clients.length + n) }));
@@ -36,7 +37,7 @@ describe('client import preview and atomic confirmation', () => {
       const before = structuredClone(state);
       try { return await fn(db); } catch (error) { state = before; throw error; }
     });
-    service = new ClientImportService(db);
+    service = new ClientImportService(db, specAuthorization(db, 'owner'));
   });
   const file = () => upload([['PARTICULIER', 'Alice', ' Alice@EXAMPLE.COM ', '07 08 09 10 11'], [' entreprise ', 'Cabinet', '', '', '', ' CI-123 ']]);
 
@@ -84,11 +85,16 @@ describe('client import preview and atomic confirmation', () => {
     expect(db.client.createManyAndReturn).not.toHaveBeenCalled();
     expect(state.clients).toEqual([existing]);
   });
-  it.each(['JURISTE', 'COMPTABLE', 'SECRETARIAT', 'AVOCAT_STAGIAIRE', 'COLLABORATEUR_ASSOCIE', 'ARCHIVISTE'])('rejects both service routes for %s', async (otherRole) => {
+  it.each(['JURISTE', 'AVOCAT_STAGIAIRE', 'COLLABORATEUR_ASSOCIE', 'ARCHIVISTE'])('rejects both service routes for %s', async (otherRole) => {
     role = otherRole;
     await expect(service.preview(file(), 'owner')).rejects.toThrow(ForbiddenException);
     await expect(service.confirm(file(), 'owner', 'bad-token', 'true')).rejects.toThrow(ForbiddenException);
     expect(db.$transaction).not.toHaveBeenCalled();
+  });
+  // PERM-03.2 — accountant and secretariat hold CLIENT_IMPORT (registry), like lawyers.
+  it.each(['COMPTABLE', 'SECRETARIAT'])('allows the preview for %s', async (otherRole) => {
+    role = otherRole;
+    await expect(service.preview(file(), 'owner')).resolves.toMatchObject({ totals: { total: 2 } });
   });
   it('rejects inactive users on both routes', async () => {
     active = false;

@@ -8,10 +8,12 @@ import { normalizePhoneForWrite, phoneForUpdate } from '../../common/phone/phone
 import { DOSSIER_PUBLIC_SELECT } from '../../common/dossier-projections';
 import { ClientType } from '../../../generated/prisma/client';
 import { validateSync } from 'class-validator';
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 
 import { PrismaService } from '../../prisma/prisma.service';
 import { ActivityLogService } from '../activity-log/activity-log.service';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { PERMISSIONS } from '../../common/authorization/permissions';
 import { CreateClientDto } from './dto/create-client.dto';
 import { UpdateClientDto } from './dto/update-client.dto';
 
@@ -20,20 +22,33 @@ export class ClientsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly activityLog: ActivityLogService,
+    private readonly authorization: AuthorizationService,
   ) { }
 
-  findAll() {
-    return this.prisma.client.findMany({
+  /** PERM-03.2 — rows: global profiles see every client; the others the clients of their assigned dossiers (+ lawyers: own unlinked). */
+  async findAll(userId: string) {
+    const actor = await this.authorization.actor(userId);
+    if (!this.authorization.holds(actor, PERMISSIONS.CLIENT_READ)) throw new ForbiddenException('Action non autorisée.');
+    const rows = await this.prisma.client.findMany({
+      where: this.authorization.clientScopeWhere(actor, PERMISSIONS.CLIENT_READ),
       orderBy: { createdAt: 'desc' },
-      include: { _count: { select: { dossiers: true } } },
+      // The count follows the same row scope as the relation below: it never reveals the existence of other dossiers.
+      include: { _count: { select: { dossiers: { where: this.authorization.dossierScopeWhere(actor, PERMISSIONS.DOSSIER_READ) } } } },
     });
+    // PERM-05.1 — contextual capabilities decided by the registry (two extra queries for the whole page, no N+1).
+    const relations = await this.authorization.clientRelations(actor, rows.map(row => row.id));
+    return rows.map(row => ({ ...row, capabilities: this.authorization.clientCapabilities(actor, row, relations.get(row.id)) }));
   }
 
-  async findOne(id: string) {
-    const client = await this.prisma.client.findUnique({
-      where: { id },
+  /** The client (404 when out of scope) with ONLY the dossiers the actor may read. */
+  async findOne(id: string, userId: string) {
+    const actor = await this.authorization.actor(userId);
+    if (!this.authorization.holds(actor, PERMISSIONS.CLIENT_READ)) throw new ForbiddenException('Action non autorisée.');
+    const client = await this.prisma.client.findFirst({
+      where: { AND: [{ id }, this.authorization.clientScopeWhere(actor, PERMISSIONS.CLIENT_READ)] },
       include: {
         dossiers: {
+          where: this.authorization.dossierScopeWhere(actor, PERMISSIONS.DOSSIER_READ),
           orderBy: { createdAt: 'desc' },
           select: { ...DOSSIER_PUBLIC_SELECT, avocatResponsable: { select: { id: true, name: true } } },
         },
@@ -44,17 +59,29 @@ export class ClientsService {
       throw new NotFoundException('Client introuvable.');
     }
 
-    return client;
+    const relation = (await this.authorization.clientRelations(actor, [client.id])).get(client.id);
+    return { ...client, capabilities: this.authorization.clientCapabilities(actor, client, relation) };
   }
 
-  async getLivrePaiements(id: string, rawQuery: LedgerQuery = {}) {
+  async getLivrePaiements(id: string, rawQuery: LedgerQuery = {}, userId: string) {
     const query = parseLedgerQuery(rawQuery);
+    // PERM-03.2 — principal and accountant: every dossier; lawyers: ONLY the dossiers they are assigned to (the totals
+    // follow). Anyone else (secretariat included): refused. Finance reads stay otherwise untouched (PERM-03.3).
+    const actor = await this.authorization.actor(userId);
+    if (!this.authorization.holds(actor, PERMISSIONS.CLIENT_LEDGER_READ)) throw new ForbiddenException('Action non autorisée.');
+    let allowedIds: Set<string> | null = null;
+    if (!this.authorization.hasGlobal(actor, PERMISSIONS.CLIENT_LEDGER_READ)) {
+      const assigned = await this.prisma.dossier.findMany({ where: { clientId: id, AND: [this.authorization.assignedDossierWhere(actor)] }, select: { id: true } });
+      if (!assigned.length) throw new NotFoundException('Client introuvable.');
+      allowedIds = new Set(assigned.map(row => row.id));
+    }
     // FINANCE F04.7.2c — ONE targeted statement (billing-tree-read.ts): exactly the inputs of
     // readDossierFinance and of the operations below, for every dossier of the client (same orders).
     // DEV-08 — the ledger and the withdrawn-imputation history come from ONE snapshot.
     const { ledger, withdrawn } = await financeReadTransaction(this.prisma, async tx => {
-      const read = await readClientLedger(tx, id);
-      if (!read) throw new NotFoundException('Client introuvable.');
+      const full = await readClientLedger(tx, id);
+      if (!full) throw new NotFoundException('Client introuvable.');
+      const read = { ...full, dossiers: full.dossiers.filter(row => !allowedIds || allowedIds.has(row.id)) };
       return { ledger: read, withdrawn: await readWithdrawnImputations(tx, { dossierIds: read.dossiers.map(row => row.id).filter(dossierId => !query.dossierId || dossierId === query.dossierId) }) };
     });
     if (query.dossierId && !ledger.dossiers.some(row => row.id === query.dossierId)) throw new NotFoundException('Dossier introuvable pour ce client.');
@@ -102,6 +129,8 @@ export class ClientsService {
   }
 
   async create(dto: CreateClientDto, userId: string) {
+    const actor = await this.authorization.actor(userId);
+    this.authorization.assert(actor, PERMISSIONS.CLIENT_CREATE);
     const errors = validateSync(Object.assign(new CreateClientDto(), dto));
     if (errors.length > 0) throw new BadRequestException(errors);
     // DEV-10 — new numbers are validated and stored in E.164.
@@ -119,6 +148,8 @@ export class ClientsService {
         telephone,
         adresse: dto.adresse || null,
         notes: dto.notes || null,
+        // PERM-03.2 — author kept for the "own unlinked client" rule; it grants nothing once a dossier is linked.
+        createdById: actor.id,
       },
     });
 
@@ -133,12 +164,15 @@ export class ClientsService {
     return client;
   }
 
-  async update(id: string, dto: UpdateClientDto) {
+  async update(id: string, dto: UpdateClientDto, userId: string) {
     const errors = validateSync(Object.assign(new UpdateClientDto(), dto));
     if (errors.length > 0) {
       throw new BadRequestException(errors);
     }
-    const current = await this.findOne(id);
+    const actor = await this.authorization.actor(userId);
+    if (!this.authorization.holds(actor, PERMISSIONS.CLIENT_UPDATE)) throw new ForbiddenException('Action non autorisée.');
+    await this.authorization.assertClient(actor, PERMISSIONS.CLIENT_UPDATE, id);
+    const current = await this.prisma.client.findUniqueOrThrow({ where: { id } });
     const numeroContribuable = dto.numeroContribuable === undefined
       ? undefined : dto.numeroContribuable?.trim() || null;
     if ((dto.type !== undefined || numeroContribuable !== undefined) &&

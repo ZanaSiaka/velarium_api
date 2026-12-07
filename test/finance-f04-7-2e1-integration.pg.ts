@@ -22,7 +22,6 @@ import { Client } from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { Prisma, PrismaClient, Role } from '../generated/prisma/client';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
@@ -43,6 +42,9 @@ import {
   Statement,
 } from './helpers/instrumented-pool';
 
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 type Row = Record<string, unknown>;
 type HttpError = {
   getStatus?: () => number;
@@ -61,26 +63,12 @@ const observer = new Client({ connectionString: process.env.DATABASE_URL });
 function servicesOf(client: PrismaClient) {
   const db = client;
   const activityLog = new ActivityLogService(db);
-  const financePermissions = new FinancePermissionService();
-  const cancellationPermissions = new FinanceCancellationPermissionService(
-    db,
-    financePermissions,
-    new InvitationAuthorizationService(db),
-  );
+  const cancellationPermissions = new FinanceCancellationPermissionService(db, authzFor(db));
   return {
-    finance: new FinanceService(db, activityLog, financePermissions),
-    factures: new FacturesService(db, activityLog),
-    provisions: new ProvisionsService(
-      db,
-      financePermissions,
-      cancellationPermissions,
-    ),
-    cancellations: new FinanceCancellationService(
-      db,
-      activityLog,
-      cancellationPermissions,
-      financePermissions,
-    ),
+    finance: new FinanceService(db, activityLog, authzFor(db)),
+    factures: new FacturesService(db, activityLog, authzFor(db)),
+    provisions: new ProvisionsService(db, cancellationPermissions, authzFor(db)),
+    cancellations: new FinanceCancellationService(db, activityLog, cancellationPermissions),
   };
 }
 const { finance, factures, provisions, cancellations } = servicesOf(prisma);
@@ -226,11 +214,11 @@ const cancelMovement = (id: string, key = randomUUID()) =>
     key,
   );
 const balance = async (caisseId: string) => {
-  const rows = json({ v: await finance.findCaisses(COMPTABLE) }).v as Row[];
+  const rows = json({ v: await finance.findCaisses(COMPTABLE, await acctId()) }).v as Row[];
   return rows.find((row) => row.id === caisseId)!.soldeExact as string;
 };
 const settled = async (factureId: string) => {
-  const detail = json(await factures.findOne(factureId));
+  const detail = json(await factures.findOne(factureId, await acctId()));
   return {
     totalRegle: detail.totalRegle as number,
     ttc: Number(detail.montantTTCExact),
@@ -308,21 +296,22 @@ ctest(
     );
     const invoiceId = invoice.value.id;
     const movement = await manual('ENTREE', 123.45);
+    // PERM-03.4: budgets +2 statements — the central authorization reads the actor (account + principal) on every call.
     const runs: [string, () => Promise<unknown>, number][] = [
       [
         'facture : rejeu',
         () => factures.create(invoiceDto(dossier, 5000), u.comptable, invKey),
-        15,
+        17,
       ],
       [
         'règlement : création',
         () => factures.addPaiement(invoiceId, payDto(100), u.comptable, payKey),
-        20,
+        22,
       ],
       [
         'règlement : rejeu',
         () => factures.addPaiement(invoiceId, payDto(100), u.comptable, payKey),
-        20,
+        22,
       ],
       [
         'règlement : surpaiement refusé',
@@ -335,31 +324,31 @@ ctest(
               randomUUID(),
             )
             .catch(() => 'refusé'),
-        20,
+        22,
       ],
       [
         'provision : création',
         () =>
           provisions.create(provisionDto(dossier, 700), u.comptable, provKey),
-        12,
+        18,
       ],
       [
         'provision : rejeu',
         () =>
           provisions.create(provisionDto(dossier, 700), u.comptable, provKey),
-        12,
+        18,
       ],
       [
         'annulation : aperçu',
         () => cancellations.preview('MOUVEMENT', movement, u.comptable),
-        15,
+        17,
       ],
-      ['annulation : mouvement', () => cancelMovement(movement, cancelKey), 15],
-      ['annulation : rejeu', () => cancelMovement(movement, cancelKey), 15],
+      ['annulation : mouvement', () => cancelMovement(movement, cancelKey), 20],
+      ['annulation : rejeu', () => cancelMovement(movement, cancelKey), 20],
       [
         'annulation : déjà annulée refusée',
         () => cancelMovement(movement).catch(() => 'refusé'),
-        15,
+        17,
       ],
     ];
     assert.deepEqual(
@@ -368,7 +357,7 @@ ctest(
       'facture : création',
     );
     assert.ok(
-      invoice.total <= 15,
+      invoice.total <= 16, // PERM-03.4: +1 (actor read from the database)
       `facture : création ${invoice.total} requêtes`,
     );
     for (const [name, work, limit] of runs) {

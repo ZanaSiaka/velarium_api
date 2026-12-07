@@ -162,8 +162,8 @@ Une erreur de configuration produit une exception générique (`BrevoConfigurati
 Point d'entrée séparé du serveur HTTP : `invitation-delivery-worker.main.ts`.
 - `NestFactory.createApplicationContext(InvitationDeliveryWorkerModule)` : aucun serveur HTTP, aucun contrôleur.
 - Refus de démarrer (code 2) si `INVITATION_DELIVERY_WORKER_ENABLED` ne vaut pas `true`.
-- Exécution protégée par `require.main === module` ; pas de script npm, pas de cron.
-- Commande future : `node dist/modules/auth/invitations/invitation-delivery-worker.main.js [--once]`. **Non lancée.**
+- Exécution protégée par `require.main === module`.
+- Commandes (INV-02) : `npm run worker:invitations` et `npm run worker:invitations:once`, soit `node dist/src/modules/auth/invitations/invitation-delivery-worker.main.js [--once]`. Voir [deploy/invitation-worker.md](deploy/invitation-worker.md).
 
 Le processus du worker peut recevoir ses propres secrets (trousseau, `BREVO_API_KEY`, `DATABASE_URL` dédiée) sans que le serveur HTTP en dispose : le serveur n'a besoin que du trousseau pour chiffrer, jamais de la clé Brevo.
 

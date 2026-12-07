@@ -14,22 +14,21 @@ import { randomUUID } from 'node:crypto';
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
 import { InvitationAuthorizationService } from '../src/modules/auth/invitations/invitation-authorization.service';
 import { FacturesService } from '../src/modules/factures/factures.service';
 import { ProvisionsService } from '../src/modules/provisions/provisions.service';
 import { DossiersService, CLIENT_LOCK_MESSAGE } from '../src/modules/dossiers/dossiers.service';
+import { authzFor } from './helpers/authz';
 
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions, financePermissions);
-const factures = new FacturesService(prisma, activityLog, cancellationPermissions);
-const provisions = new ProvisionsService(prisma, financePermissions, cancellationPermissions);
-const dossiers = new DossiersService(prisma, activityLog, financePermissions);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, cancellationPermissions, authzFor(prisma));
+const dossiers = new DossiersService(prisma, activityLog, authzFor(prisma));
 
 const u = { comptable: '', principal: '' };
 let clientA = '', clientB = '', clientC = '', bank = '';
@@ -58,6 +57,7 @@ before(async () => {
   assert.equal(Number(db.port), Number(TEST_PORT));
   const [comptable, principal] = await Promise.all([user('COMPTABLE', 'comptable'), user('AVOCAT', 'principal')]);
   Object.assign(u, { comptable: comptable.id, principal: principal.id });
+  await prisma.invitationAuthority.create({ data: { id: 'cabinet', principalUserId: principal.id, version: 1, designationReference: 'DEV-06-TEST' } });
   [clientA, clientB, clientC] = (await Promise.all(['Client A', 'Client B', 'Client C'].map(nom => prisma.client.create({ data: { nom } })))).map(c => c.id);
   bank = (await prisma.caisse.create({ data: { nom: 'Banque DEV-06', type: 'BANCAIRE', devise: 'XOF', soldeInitial: '0.00', moyensOperation: ['VIREMENT'] } })).id;
 });

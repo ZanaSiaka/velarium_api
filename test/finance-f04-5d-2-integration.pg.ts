@@ -15,7 +15,6 @@ import { randomUUID } from 'node:crypto';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceService } from '../src/modules/finance/finance.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
@@ -29,19 +28,21 @@ import { BILLING_INVOICE_INCLUDE, BILLING_PROVISION_INCLUDE, readInvoiceBalance,
 import { readProvisionBalance } from '../src/common/finance/financial-read';
 import { readImputationContext } from '../src/common/finance/imputation-context';
 import { FINANCE_TRANSACTION_TIMEOUT_CODE, treasuryTransaction } from '../src/common/finance/treasury';
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 const PARALLEL = 8;
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions, financePermissions);
-const finance = new FinanceService(prisma, activityLog, financePermissions);
-const factures = new FacturesService(prisma, activityLog);
-const provisions = new ProvisionsService(prisma, financePermissions, cancellationPermissions);
-const dashboard = new DashboardService(prisma, financePermissions);
-const dossiers = new DossiersService(prisma, activityLog, financePermissions);
-const clients = new ClientsService(prisma, activityLog);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const finance = new FinanceService(prisma, activityLog, authzFor(prisma));
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, cancellationPermissions, authzFor(prisma));
+const dashboard = new DashboardService(prisma, authzFor(prisma));
+const dossiers = new DossiersService(prisma, activityLog, authzFor(prisma));
+const clients = new ClientsService(prisma, activityLog, authzFor(prisma));
 
 const u = { comptable: '', principal: '', avocat: '', juriste: '', delegue: '', inactif: '' };
 let clientId = '';
@@ -66,7 +67,7 @@ const cancel = (provisionId: string, actor = u.comptable) =>
   cancellations.cancel({ cible: 'PROVISION', cibleId: provisionId, motif: MOTIF_ANNULATION } as any, actor, randomUUID()) as Promise<any>;
 const pay = (factureId: string, montant: number) =>
   factures.addPaiement(factureId, { montant, caisseId: bank, moyenPaiement: 'VIREMENT', datePaiement: '2026-11-21' } as any, u.comptable, randomUUID()) as Promise<any>;
-const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any)).soldeExact;
+const balance = async (id: string) => (await finance.findCaisse(id, 'COMPTABLE' as any, undefined, undefined, await acctId())).soldeExact;
 const status = (e: any) => e?.getStatus?.();
 const code = (e: any) => e?.getResponse?.()?.code;
 const json = (value: unknown) => JSON.parse(JSON.stringify(value));
@@ -89,7 +90,7 @@ async function snapshot(dossierId: string) {
 }
 /** Stored invoice status = the financial reading (no stale status after any concurrent mix). */
 async function assertInvoiceCoherent(factureId: string) {
-  const invoice: any = await factures.findOne(factureId);
+  const invoice: any = await factures.findOne(factureId, await acctId());
   if (invoice.montants.statutCalcule !== null) assert.equal(invoice.statut, invoice.montants.statutCalcule, `${invoice.numero}: stored status`);
   return invoice;
 }
@@ -151,14 +152,15 @@ test('PG — cas de référence 2026-026 : aperçu sans écriture, retrait, reje
   // Independent opening fee: 100 000 XOF encashed with its own cash movement.
   const feeCash = await prisma.mouvementFinance.create({ data: { type: 'ENTREE', montant: '100000.00', categorie: 'FRAIS_OUVERTURE_DOSSIER', source: 'FRAIS_OUVERTURE_DOSSIER', caisseId: bank, userId: u.comptable, dossierId: dossier } });
   await prisma.fraisOuvertureDossier.create({ data: { dossierId: dossier, montant: '100000.00', statut: 'PAYE', datePaiement: new Date('2026-11-10'), mouvementFinanceId: feeCash.id } });
-  const due = '2026-11-28';
+  // PERM-03.4 — deterministic clock: the due date is always in the future relative to the run (the case is about amounts and statuses, not about a calendar date).
+  const due = new Date(Date.now() + 45 * 86_400_000).toISOString().slice(0, 10);
   const fac = await newInvoice(dossier, 2250000, due); // 2 250 000 HT + 18 % = 2 655 000 TTC
   const p = await newProvision(dossier, 300000);
   const imp = await impute(p, fac, 250000);
   const recu = (await prisma.recuEncaissement.findFirstOrThrow({ where: { mouvementFinance: { provision: { id: p } } } })).numero;
-  const ledger0: any = await dossiers.getLivrePaiements(dossier, 'COMPTABLE' as any);
-  const client0: any = await clients.getLivrePaiements(ownClient);
-  const dash0: any = await dashboard.getSummary('COMPTABLE' as any, '2026-01-01', new Date().toISOString().slice(0, 10));
+  const ledger0: any = await dossiers.getLivrePaiements(dossier, 'COMPTABLE' as any, await acctId());
+  const client0: any = await clients.getLivrePaiements(ownClient, {}, u.principal);
+  const dash0: any = await dashboard.getSummary(await acctId(), '2026-01-01', new Date().toISOString().slice(0, 10));
   const s0 = await snapshot(dossier);
 
   const ap = await preview(p, imp.id);
@@ -194,19 +196,19 @@ test('PG — cas de référence 2026-026 : aperçu sans écriture, retrait, reje
   assert.deepEqual([replay.rejeu, replay.etatActuel.imputation.etat, replay.etatActuel.provision.disponibleExact], [true, 'RETIREE', '300000.00']);
   assert.deepEqual(await snapshot(dossier), s1, 'a replay writes nothing');
   // Ledgers: provision 300 000 available, invoice 0 paid / 2 655 000 due, real cash 400 000 unchanged.
-  const ledger1: any = await dossiers.getLivrePaiements(dossier, 'COMPTABLE' as any);
+  const ledger1: any = await dossiers.getLivrePaiements(dossier, 'COMPTABLE' as any, await acctId());
   const m0 = ledger0.consolidation.montants, m1 = ledger1.consolidation.montants;
   assert.deepEqual([m1.totalProvisionsImputees, m1.totalProvisionsDisponibles, m1.resteAPayer, m1.totalEncaisseGlobal, m0.totalEncaisseGlobal],
     ['0.00', '300000.00', '2655000.00', '400000.00', '400000.00']);
   const invoiceRead = ledger1.consolidation.factures.find((row: any) => row.id === fac);
   assert.deepEqual([invoiceRead.montantRegle, invoiceRead.resteAPayer, invoiceRead.statut], ['0.00', '2655000.00', expectedStatus]);
   assert.deepEqual(ledger1.imputationsRetirees.map((row: any) => [row.id, row.montantExact, row.retrait.motif]), [[imp.id, '250000.00', MOTIF]]);
-  const client1: any = await clients.getLivrePaiements(ownClient);
+  const client1: any = await clients.getLivrePaiements(ownClient, {}, u.principal);
   assert.equal(new Prisma.Decimal(client1.solde).minus(client0.solde).toFixed(2), '250000.00');
   assert.equal(client1.totalEncaisse, client0.totalEncaisse);
-  const dash1: any = await dashboard.getSummary('COMPTABLE' as any, '2026-01-01', new Date().toISOString().slice(0, 10));
+  const dash1: any = await dashboard.getSummary(await acctId(), '2026-01-01', new Date().toISOString().slice(0, 10));
   if (dash0.impayes !== null && dash1.impayes !== null) assert.equal(new Prisma.Decimal(dash1.impayes).minus(dash0.impayes).toFixed(2), '250000.00');
-  const history: any = await factures.findOne(fac);
+  const history: any = await factures.findOne(fac, await acctId());
   assert.equal(history.imputationsProvisionRetirees[0].id, imp.id);
   assert.equal(await prisma.annulationFinanciere.count({ where: { cibleId: { in: [imp.id, p] } } }), 0, 'no AnnulationFinanciere');
 });
@@ -274,10 +276,8 @@ test('PG — sécurité : permissions d’aperçu, de confirmation, de création
   // Preview: comptable and AUTH-02 principal allowed; ordinary AVOCAT and AUTH-02 delegate see a PERMISSION block.
   assert.equal((await preview(p, imp.id, u.comptable)).peutRetirer, true);
   assert.equal((await preview(p, imp.id, u.principal)).peutRetirer, true);
-  for (const actor of [u.avocat, u.delegue]) {
-    const ap = await preview(p, imp.id, actor);
-    assert.deepEqual([ap.peutRetirer, ap.blocages.map((b: any) => b.code)], [false, ['PERMISSION']]);
-  }
+  // PERM-03.3: no informational preview any more — ordinary AVOCAT and delegate get 403.
+  for (const actor of [u.avocat, u.delegue]) await assert.rejects(preview(p, imp.id, actor), (e: any) => status(e) === 403);
   // Inactive user or no Finance access: 403, no data at all.
   for (const actor of [u.inactif, u.juriste]) await assert.rejects(preview(p, imp.id, actor), (e: any) => status(e) === 403);
   // Confirmation: 403 for the same profiles, nothing written.
@@ -374,7 +374,7 @@ test('PG — idempotence de la création : même clé, montant ou facture diffé
   assert.equal(await prisma.activityLog.count({ where: { action: 'PROVISION_IMPUTEE', entityId: first.id } }), 1);
   await assert.rejects(impute(p, fac, 201, u.comptable, key), (e: any) => status(e) === 409 && code(e) === 'CLE_IDEMPOTENCE_REUTILISEE');
   await assert.rejects(impute(p, f2, 200, u.comptable, key), (e: any) => status(e) === 409 && code(e) === 'CLE_IDEMPOTENCE_REUTILISEE');
-  await assert.rejects(impute(p, fac, 200, u.avocat, key), (e: any) => status(e) === 409 && code(e) === 'CLE_IDEMPOTENCE_REUTILISEE');
+  await assert.rejects(impute(p, fac, 200, u.avocat, key), (e: any) => status(e) === 403);
   await assert.rejects(impute(p, fac, 50), (e: any) => status(e) === 400 && /déjà une imputation active/.test(e.message));
   await withdraw(p, first.id);
   const afterWithdrawal = await impute(p, fac, 200, u.comptable, key);

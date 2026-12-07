@@ -8,8 +8,9 @@ import { BrevoSettings } from './brevo-settings';
 import { BrevoInvitationTransport } from './brevo-invitation.transport';
 import { InvitationDeliveryWorker } from './invitation-delivery.worker';
 
-// DORMANT. Not imported by AppModule, AuthModule or InvitationFoundationModule; loaded only by the
-// separate entry point invitation-delivery-worker.main.ts, which itself requires an explicit flag.
+// DORMANT: nothing runs at module init. Loaded by the separate entry point invitation-delivery-worker.main.ts
+// (explicit flag required) and, since DEPLOY-02, by InternalCronModule for the secret-protected scheduled route.
+// Not imported by AuthModule or InvitationFoundationModule.
 // The ONLY place providing decryption (InvitationDeliveryOpener) and the Brevo transport; nothing
 // is exported. No controller, webhook, scheduler or lifecycle hook: nothing runs at module init.
 @Module({ imports: [PrismaModule],

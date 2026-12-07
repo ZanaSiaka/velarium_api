@@ -1,3 +1,5 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, jest } from '../../../../test/helpers/spec';
+import { specAuthorization } from '../../../../test/helpers/spec-authorization';
 import { INestApplication, UnauthorizedException, ValidationPipe } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
@@ -8,11 +10,14 @@ import { ClientImportService } from './client-import.service';
 import { upload } from './client-import.fixtures';
 import { IMPORT_LIMITS } from './client-workbook';
 
-jest.mock('../../../prisma/prisma.service', () => ({ PrismaService: class {} }));
 
 describe('client import HTTP contracts and role guard', () => {
   let app: INestApplication;
   const preview = jest.fn(), confirm = jest.fn();
+  // Real permission check of the import service (profile read from the database), driven by the test header.
+  let role = 'AVOCAT';
+  const db: any = { user: { findUnique: async () => ({ id: 'owner', role, active: true }) } };
+  const permissions = new ClientImportService(db, specAuthorization(db));
   beforeAll(async () => {
     const module = await Test.createTestingModule({
       controllers: [ClientImportController],
@@ -21,7 +26,7 @@ describe('client import HTTP contracts and role guard', () => {
         { provide: APP_GUARD, useValue: { canActivate(context) {
           const req = context.switchToHttp().getRequest();
           if (!req.headers['x-test-role']) throw new UnauthorizedException();
-          req.user = { id: 'owner', role: req.headers['x-test-role'] }; return true;
+          role = req.headers['x-test-role']; req.user = { id: 'owner', role }; return true;
         } } },
         { provide: APP_GUARD, useClass: RolesGuard },
       ],
@@ -37,9 +42,14 @@ describe('client import HTTP contracts and role guard', () => {
     await request(app.getHttpServer()).post('/api/clients/import/' + phase).expect(401);
     expect(preview).not.toHaveBeenCalled(); expect(confirm).not.toHaveBeenCalled();
   });
-  it.each(['preview', 'confirm'])('rejects non-lawyers on %s before parsing an upload', async (phase) => {
-    await request(app.getHttpServer()).post('/api/clients/import/' + phase).set('x-test-role', 'COMPTABLE').expect(403);
-    expect(preview).not.toHaveBeenCalled(); expect(confirm).not.toHaveBeenCalled();
+  // PERM-03.2 — the profile decision moved from a controller role list to the permission registry, in the service.
+  it.each(['JURISTE', 'ARCHIVISTE', 'AVOCAT_STAGIAIRE', 'COLLABORATEUR_ASSOCIE'])('refuses the import permission to %s', async (profile) => {
+    preview.mockImplementation(async (_file: unknown, userId: string) => { await permissions.assertPermission(db, userId); return {}; });
+    await request(app.getHttpServer()).post('/api/clients/import/preview').set('x-test-role', profile).expect(403);
+  });
+  it.each(['AVOCAT', 'COMPTABLE', 'SECRETARIAT'])('grants the import permission to %s', async (profile) => {
+    preview.mockImplementation(async (_file: unknown, userId: string) => { await permissions.assertPermission(db, userId); return { totals: {} }; });
+    await request(app.getHttpServer()).post('/api/clients/import/preview').set('x-test-role', profile).expect(201);
   });
   it('accepts a multipart preview for a lawyer', async () => {
     await request(app.getHttpServer()).post('/api/clients/import/preview').set('x-test-role', 'AVOCAT').attach('file', upload([['PARTICULIER', 'Alice']]).buffer, 'clients.xlsx').expect(201);

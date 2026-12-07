@@ -43,14 +43,16 @@ import {
 import { validateSync } from 'class-validator';
 import { hasKycDeclaration } from './dto/kyc-declaration.validator';
 
-import { FinancePermissionService } from '../finance/finance-permission.service';
 
 import { readDossierFinance } from './dossier-finance-read';
 
 import { assertPaymentMethodAllowed } from '../../common/finance/payment-methods';
 import { normalizePhoneForWrite, phoneForUpdate } from '../../common/phone/phone';
 import { NotificationsService } from '../notifications/notifications.service';
+import { AuthorizationService } from '../../common/authorization/authorization.service';
+import { Actor, PERMISSIONS } from '../../common/authorization/permissions';
 import { dedupeKeyOf } from '../notifications/notification.contracts';
+import { uncoveredUpdateFields } from './dossier-field-policy';
 
 /** DEV-06 — shown to the user when the client of a dossier with a financial history is refused. */
 export const CLIENT_LOCK_MESSAGE = 'Le client ne peut plus être modifié : ce dossier a un historique financier (frais d’ouverture, facture, paiement, provision, reçu ou mouvement, même annulé). Les autres informations du dossier restent modifiables.';
@@ -60,9 +62,48 @@ export class DossiersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly activityLog: ActivityLogService,
-    private readonly financePermissions: FinancePermissionService,
+    // PERM-03.2 — central authorization (assignment, responsibility, principal): decisions come from the database.
+    private readonly authorization: AuthorizationService,
     @Optional() private readonly notifications?: NotificationsService,
   ) { }
+
+  /**
+   * PERM-03.4 — when people are REMOVED from a dossier (collaborator withdrawn, lead lawyer replaced), every open task of that
+   * dossier still assigned to them needs a new assignee: the responsible lawyer receives ONE internal notification per task,
+   * written inside the same transaction. Idempotent: one event = (task, assignment number, removed person, responsible lawyer),
+   * enforced by the notification deduplication key, whatever the retries. Nothing is reassigned automatically.
+   */
+  private async flagTasksNeedingReassignment(
+    tx: Prisma.TransactionClient,
+    dossier: { id: string; reference: string; avocatResponsableId: string },
+    actorId: string,
+    before: { avocatResponsableId: string; collaborateurs: { userId: string }[] },
+    collaborateurIds: string[] | undefined,
+  ) {
+    if (!this.notifications) return;
+    const previous = new Set([before.avocatResponsableId, ...before.collaborateurs.map(row => row.userId)]);
+    const remaining = new Set([dossier.avocatResponsableId, ...(collaborateurIds ?? before.collaborateurs.map(row => row.userId))]);
+    const removed = [...previous].filter(userId => !remaining.has(userId));
+    if (!removed.length) return;
+    const tasks = await tx.tache.findMany({
+      where: { dossierId: dossier.id, assigneAId: { in: removed }, statut: { not: 'TERMINEE' } },
+      select: { id: true, titre: true, assigneAId: true, assignationVersion: true }, orderBy: { id: 'asc' },
+    });
+    for (const task of tasks) {
+      await this.notifications.createInTransaction(tx, {
+        destinataireId: dossier.avocatResponsableId,
+        auteurId: actorId,
+        type: 'TACHE_REAFFECTATION_REQUISE',
+        titre: 'Tâche à réaffecter',
+        message: `Une tâche du dossier ${dossier.reference} est assignée à une personne qui n’y est plus affectée : elle doit être réaffectée.`,
+        lien: `/dossiers/${encodeURIComponent(dossier.id)}`,
+        entiteType: 'Tache',
+        entiteId: task.id,
+        dedupeKey: dedupeKeyOf('TACHE_REAFFECTATION_REQUISE', task.id, task.assignationVersion, task.assigneAId, dossier.avocatResponsableId),
+        email: null,
+      });
+    }
+  }
 
   /**
    * DEV-03 — notifies the NEW lead lawyer / collaborators of a dossier, INSIDE the business transaction (same
@@ -115,18 +156,24 @@ export class DossiersService {
 
   private async listDossiers(archive: boolean, userId?: string) {
     const user = await this.viewer(userId);
-    const canFinance = this.financePermissions.canViewFinance(user.role);
+    const actor = await this.authorization.actor(userId);
+    const canFinance = this.authorization.holds(actor, PERMISSIONS.INVOICE_READ);
     const rows = await this.prisma.dossier.findMany({
-      where: { archive }, orderBy: archive ? { archivedAt: 'desc' } : { createdAt: 'desc' },
+      // PERM-03.2 — rows: principal = all; every other profile = the dossiers it is currently assigned to.
+      where: { archive, AND: [this.authorization.dossierScopeWhere(actor, PERMISSIONS.DOSSIER_READ)] }, orderBy: archive ? { archivedAt: 'desc' } : { createdAt: 'desc' },
       select: {
         ...DOSSIER_PUBLIC_SELECT,
         client: { select: { id: true, nom: true, type: true } },
         avocatResponsable: { select: { id: true, name: true } },
+        // PERM-05.1 — assignment facts used ONLY to compute the capabilities below; stripped before serialisation.
+        collaborateurs: { select: { userId: true } },
         ...(canFinance ? { fraisOuverture: { select: { id: true, montant: true, statut: true, datePaiement: true, factureId: true } } } : {}),
       },
     });
     // No KYC in list responses, including for lawyers.
-    return rows.map(row => ({ ...row, ...(canFinance ? { fraisOuverture: row.fraisOuverture ? {
+    return rows.map(({ collaborateurs, ...row }) => ({ ...row,
+      capabilities: this.authorization.dossierCapabilities(actor, { responsableId: row.avocatResponsableId, collaboratorIds: collaborateurs.map(c => c.userId) }),
+      ...(canFinance ? { fraisOuverture: row.fraisOuverture ? {
       ...row.fraisOuverture, montant: Number(row.fraisOuverture.montant), statutAffichage: row.fraisOuverture.statut === 'PAYE' ? 'PAYE' : 'IMPAYE',
     } : null } : {}) }));
   }
@@ -141,8 +188,12 @@ export class DossiersService {
   async getLivrePaiements(
     id: string,
     role?: Role,
+    userId?: string,
   ) {
-    this.financePermissions.require(!!role && this.financePermissions.canViewFinance(role), 'Accès financier non autorisé.');
+    // PERM-03.3 — the dossier ledger follows the financial scope: principal and accountant everywhere, ordinary lawyers only on
+    // the dossiers they are assigned to (404 otherwise). Accountant access is financial only: no legal data is added here.
+    const ledgerActor = await this.authorization.actor(userId);
+    await this.authorization.assertFinanceOnDossier(ledgerActor, PERMISSIONS.FINANCE_DOSSIER_LEDGER_READ, id);
     // FINANCE F04.7.2c — ONE targeted statement (billing-tree-read.ts): the dossier with its full client and
     // exactly the inputs of readDossierFinance (same orders and active-imputation filter as before).
     // FINANCE F04.7.2d — that statement and the history of the withdrawn imputations are read in ONE
@@ -206,9 +257,20 @@ export class DossiersService {
   // DETAIL D'UN DOSSIER
   // ============================================================
 
+  /**
+   * With `userId`: the dossier ONLY if the actor can read it (404 otherwise, existence is never revealed); the suspicion
+   * fields only for the principal and the responsible lawyer. Without `userId`: internal existence read (safe
+   * projection, no suspicion fields) — never wire it to a route.
+   */
   async findOne(id: string, userId?: string) {
-    // Internal D1 existence checks receive a safe projection, never privileged KYC.
-    const canKyc = userId ? (await this.viewer(userId)).role === Role.AVOCAT : false;
+    let canKyc = false;
+    let capabilities: ReturnType<AuthorizationService['dossierCapabilities']> | undefined;
+    if (userId) {
+      const actor = await this.authorization.actor(userId);
+      const context = await this.authorization.assertOnVisibleDossier(actor, PERMISSIONS.DOSSIER_READ, id);
+      canKyc = this.authorization.can(actor, PERMISSIONS.DOSSIER_SUSPICION_READ, { dossier: context });
+      capabilities = this.authorization.dossierCapabilities(actor, context);
+    }
     const dossier = await this.prisma.dossier.findUnique({
       where: { id },
       select: {
@@ -222,7 +284,7 @@ export class DossiersService {
     if (!dossier) throw new NotFoundException('Dossier introuvable.');
     // DEV-06 — read model for the form: the client can only be changed while the dossier has no financial history.
     const clientModifiable = !await this.hasFinancialHistory(this.prisma, id);
-    return { ...dossier, clientModifiable, clientVerrouMotif: clientModifiable ? null : CLIENT_LOCK_MESSAGE };
+    return { ...dossier, ...(capabilities ? { capabilities } : {}), clientModifiable, clientVerrouMotif: clientModifiable ? null : CLIENT_LOCK_MESSAGE };
   }
 
   /**
@@ -317,6 +379,9 @@ export class DossiersService {
       throw new BadRequestException('La déclaration du soupçon est obligatoire lorsque le soupçon est actif.');
     }
 
+    // PERM-03.2 — creation is a profile permission (principal, lawyers, accountant, secretariat).
+    this.authorization.assert(await this.authorization.actor(userId), PERMISSIONS.DOSSIER_CREATE);
+
     // ============================================================
     // VALIDATION MONTANT
     // ============================================================
@@ -371,18 +436,19 @@ export class DossiersService {
       await this.dossierTransaction(
         async (tx) => {
           // Apply the same account and movement permissions as the Finance module.
-          const encaisseur = await tx.user.findUnique({ where: { id: userId } });
-          if (!encaisseur?.active) {
+          // PERM-03.2 — decided in THIS transaction (account, role and principal read in the same snapshot).
+          const encaisseur = await this.authorization.actor(userId, tx).catch(() => null);
+          if (!encaisseur) {
             throw new ForbiddenException('Utilisateur d’encaissement absent ou inactif.');
           }
-          this.financePermissions.require(
-            this.financePermissions.canViewCaisses(encaisseur.role) &&
-            this.financePermissions.canCreateMouvement(encaisseur.role),
-            'Vous n’avez pas les permissions nécessaires pour encaisser les frais d’ouverture.',
-          );
+          // Dedicated opening-fee workflow: grants the secretariat nothing else in Finance (accounts, movements...).
+          this.authorization.assert(encaisseur, PERMISSIONS.FINANCE_OPENING_FEE_COLLECT);
 
-          if (encaisseur.role !== Role.AVOCAT && (dto.kycSoupcon === true || dto.declarationSoupcon !== undefined)) {
-            throw new ForbiddenException('Informations KYC réservées aux avocats actifs.');
+          // Suspicion / declaration: the principal, or the lawyer who is (being made) responsible for this new dossier.
+          if (dto.kycSoupcon === true || dto.declarationSoupcon !== undefined) {
+            this.authorization.assert(encaisseur, PERMISSIONS.DOSSIER_SUSPICION_WRITE, {
+              dossier: { responsableId: dto.avocatResponsableId, collaboratorIds: [] },
+            });
           }
 
           replayed = false;
@@ -421,6 +487,8 @@ export class DossiersService {
               'Client introuvable.',
             );
           }
+          // PERM-03.2 — the client must be visible to the creator (global profiles, or linked/own unlinked clients).
+          await this.authorization.assertClient(encaisseur, PERMISSIONS.CLIENT_READ, dto.clientId, tx);
 
           // ======================================================
           // AVOCAT RESPONSABLE
@@ -445,6 +513,9 @@ export class DossiersService {
 
           if (!avocatResponsable.active) {
             throw new BadRequestException('Avocat responsable inactif.');
+          }
+          if (avocatResponsable.role !== Role.AVOCAT) {
+            throw new BadRequestException('L’avocat responsable doit être un avocat actif.');
           }
 
           // ======================================================
@@ -569,6 +640,9 @@ export class DossiersService {
           const collaborateurIds = await this.validateCollaborateurs(
             tx, dto.collaborateurIds === undefined ? [] : dto.collaborateurIds,
           );
+          // PERM-03.2 — the creator is assigned at creation (as collaborator unless already the responsible lawyer):
+          // an ordinary assignment, revocable like any other, never a permanent right of its own.
+          if (userId !== dto.avocatResponsableId && !collaborateurIds.includes(userId)) collaborateurIds.push(userId);
 
           const reference = await this.generateReference(tx);
 
@@ -1006,6 +1080,8 @@ export class DossiersService {
   private async validateCollaborateurs(
     tx: Prisma.TransactionClient,
     ids: string[],
+    /** Collaborators already assigned: kept as they are even if the account was deactivated since (history is never rewritten). */
+    alreadyAssigned: readonly string[] = [],
   ): Promise<string[]> {
     if (!Array.isArray(ids) || ids.some((id) => typeof id !== 'string' || !id.trim())) {
       throw new BadRequestException('Identifiants des collaborateurs invalides.');
@@ -1014,10 +1090,14 @@ export class DossiersService {
     if (uniqueIds.length > 0) {
       const users = await tx.user.findMany({
         where: { id: { in: uniqueIds } },
-        select: { id: true },
+        select: { id: true, active: true },
       });
       if (users.length !== uniqueIds.length) {
         throw new NotFoundException('Un ou plusieurs collaborateurs sont introuvables.');
+      }
+      // PERM-03.4 — a NEW assignment to an inactive account is refused; an assignment that already exists is left untouched.
+      if (users.some(user => !user.active && !alreadyAssigned.includes(user.id))) {
+        throw new BadRequestException('Un collaborateur est inactif : il ne peut pas être affecté au dossier.');
       }
     }
     return uniqueIds;
@@ -1035,17 +1115,14 @@ export class DossiersService {
     for (const field of ['natureAffaire', 'typeDossier', 'clientId', 'avocatResponsableId'] as const) {
       if (dto[field] !== undefined && !dto[field]?.trim()) throw new BadRequestException('Un champ obligatoire ne peut pas être effacé.');
     }
-    await this.findOne(id);
-
     let notificationIds: string[] = [];
     const dossier =
       await this.dossierTransaction(
         async (tx) => {
           notificationIds = [];
-          if (dto.kycSoupcon !== undefined || dto.declarationSoupcon !== undefined) {
-            const actor = await tx.user.findUnique({ where: { id: userId }, select: { active: true, role: true } });
-            if (!actor?.active || actor.role !== Role.AVOCAT) throw new ForbiddenException('Informations KYC réservées aux avocats actifs.');
-          }
+          // PERM-03.2 — every decision below is taken INSIDE this Serializable transaction, from current rows.
+          const actor = await this.authorization.actor(userId, tx);
+          const context = await this.authorization.assertOnVisibleDossier(actor, PERMISSIONS.DOSSIER_UPDATE_OPERATIONAL, id, tx);
           const current = await tx.dossier.findUniqueOrThrow({
             where: { id },
             select: {
@@ -1053,6 +1130,7 @@ export class DossiersService {
               avocatClientTelephone: true, avocatResponsableId: true, collaborateurs: { select: { userId: true } },
             },
           });
+          this.assertUpdateAllowed(actor, context, current, dto);
           if (current.archive && dto.statut !== undefined && dto.statut !== 'CLOTURE') {
             throw new BadRequestException('Désarchivez le dossier avant de changer son statut.');
           }
@@ -1065,6 +1143,10 @@ export class DossiersService {
           }
           if (dto.clientId !== undefined && !await tx.client.findUnique({ where: { id: dto.clientId }, select: { id: true } })) {
             throw new NotFoundException('Client introuvable.');
+          }
+          // The target client must be visible to the actor (no attaching a dossier to an out-of-scope client).
+          if (dto.clientId !== undefined && dto.clientId !== current.clientId) {
+            await this.authorization.assertClient(actor, PERMISSIONS.CLIENT_READ, dto.clientId, tx);
           }
           // DEV-06 — checked in THIS Serializable transaction (a concurrent invoice / provision / movement either
           // commits before and is seen here, or conflicts and is retried). Re-sending the same client is not a change.
@@ -1082,13 +1164,17 @@ export class DossiersService {
             if (!avocat) {
               throw new NotFoundException('Avocat responsable introuvable.');
             }
-            if (!avocat.active) {
+            // Only a CHANGE of responsible lawyer needs an active lawyer; re-sending the current one never rewrites history.
+            if (!avocat.active && dto.avocatResponsableId !== current.avocatResponsableId) {
               throw new BadRequestException('Avocat responsable inactif.');
+            }
+            if (avocat.role !== Role.AVOCAT && dto.avocatResponsableId !== current.avocatResponsableId) {
+              throw new BadRequestException('L’avocat responsable doit être un avocat actif.');
             }
           }
           const collaborateurIds = dto.collaborateurIds === undefined
             ? undefined
-            : await this.validateCollaborateurs(tx, dto.collaborateurIds);
+            : await this.validateCollaborateurs(tx, dto.collaborateurIds, current.collaborateurs.map(row => row.userId));
           if (collaborateurIds !== undefined) {
             await tx
               .dossierCollaborateur
@@ -1172,6 +1258,7 @@ export class DossiersService {
               },
             });
           notificationIds = await this.notifyDossierAssignees(tx, updated, userId, newTargets);
+          await this.flagTasksNeedingReassignment(tx, updated, userId, current, collaborateurIds);
           return updated;
         },
       );
@@ -1199,17 +1286,71 @@ export class DossiersService {
       },
     });
 
-    return this.findOne(dossier.id, userId);
+    try {
+      return await this.findOne(dossier.id, userId);
+    } catch (error) {
+      // The author removed their own assignment: the change is committed, the dossier is no longer readable by them.
+      if (error instanceof NotFoundException) return { id: dossier.id, reference: dossier.reference, acces: 'RETIRE' as const };
+      throw error;
+    }
+  }
+
+  /**
+   * PERM-03.2 — field-level authorization of an update, evaluated against the CURRENT values (re-sending an unchanged
+   * value is not a change). Rule per class of field:
+   * - suspicion / declaration → principal or responsible lawyer;
+   * - responsible lawyer, collaborators → DOSSIER_ASSIGN (principal, responsible lawyer);
+   * - closing or reopening (status entering or leaving CLOTURE) → DOSSIER_CLOSE (principal, responsible lawyer);
+   * - client → DOSSIER_UPDATE (principal, assigned lawyers; NOT collaborating associates, trainees, jurists);
+   * - every other operational field → DOSSIER_UPDATE_OPERATIONAL (already asserted by the caller).
+   */
+  private assertUpdateAllowed(
+    actor: Actor,
+    context: NonNullable<Parameters<AuthorizationService['can']>[2]>['dossier'],
+    current: { clientId: string; statut: string; kycSoupcon: boolean; declarationSoupcon: string | null; avocatResponsableId: string; collaborateurs: { userId: string }[] },
+    dto: UpdateDossierDto,
+  ) {
+    const dossier = context ?? undefined;
+    const can = (permission: Parameters<AuthorizationService['can']>[1]) => this.authorization.can(actor, permission, { dossier });
+    const deny = (message: string) => { throw new ForbiddenException(message); };
+    const trimmed = (value: string | null | undefined) => value?.trim() || null;
+    if ((dto.kycSoupcon !== undefined && dto.kycSoupcon !== current.kycSoupcon) ||
+        (dto.declarationSoupcon !== undefined && trimmed(dto.declarationSoupcon) !== trimmed(current.declarationSoupcon))) {
+      if (!can(PERMISSIONS.DOSSIER_SUSPICION_WRITE)) deny('Informations de soupçon réservées au principal et à l’avocat responsable.');
+    }
+    if (dto.avocatResponsableId !== undefined && dto.avocatResponsableId !== current.avocatResponsableId && !can(PERMISSIONS.DOSSIER_ASSIGN)) {
+      deny('Le changement de responsable est réservé au principal et à l’avocat responsable.');
+    }
+    if (dto.collaborateurIds !== undefined) {
+      const wanted = [...new Set(dto.collaborateurIds)].sort().join('|');
+      const present = current.collaborateurs.map(row => row.userId).sort().join('|');
+      if (wanted !== present && !can(PERMISSIONS.DOSSIER_ASSIGN)) deny('La gestion des affectations est réservée au principal et à l’avocat responsable.');
+    }
+    if (dto.statut !== undefined && dto.statut !== current.statut && (dto.statut === 'CLOTURE' || current.statut === 'CLOTURE') && !can(PERMISSIONS.DOSSIER_CLOSE)) {
+      deny('La clôture et la réouverture sont réservées au principal et à l’avocat responsable.');
+    }
+    if (dto.clientId !== undefined && dto.clientId !== current.clientId && !can(PERMISSIONS.DOSSIER_UPDATE)) {
+      deny('Le changement de client n’est pas autorisé pour votre profil.');
+    }
+    // PERM-03.4 — explicit allow-list: profiles that only hold the operational right (collaborating associate, trainee, jurist)
+    // may change nothing outside OPERATIONAL_DOSSIER_FIELDS and the governed fields above.
+    if (!can(PERMISSIONS.DOSSIER_UPDATE) && uncoveredUpdateFields(dto as Record<string, unknown>).length) {
+      deny('Certains champs ne sont pas modifiables pour votre profil.');
+    }
   }
 
   // ============================================================
   // LISTE DES FRAIS D'OUVERTURE
   // ============================================================
 
-  async findFraisOuverture(role?: Role) {
-    this.financePermissions.require(!!role && this.financePermissions.canViewFinance(role) && this.financePermissions.canViewCaisses(role), 'Accès financier refusé.');
-    // Scope unchanged: every opening fee, newest first (the route has no filter nor pagination).
+  async findFraisOuverture(role?: Role, userId?: string) {
+    // PERM-03.3 — principal / accountant: every opening fee (unchanged); ordinary lawyer: the opening fees of his assigned dossiers only.
+    const feeActor = await this.authorization.actor(userId);
+    if (!this.authorization.holds(feeActor, PERMISSIONS.FINANCE_DOSSIER_LEDGER_READ)) throw new ForbiddenException('Accès financier refusé.');
+    const allowed: string[] | null = await this.authorization.financeDossierIds(feeActor, PERMISSIONS.FINANCE_DOSSIER_LEDGER_READ);
+    // Scope unchanged for global actors: every opening fee, newest first (the route has no filter nor pagination).
     const frais = await this.prisma.fraisOuvertureDossier.findMany({
+      where: allowed ? { dossierId: { in: allowed } } : undefined,
       orderBy: { createdAt: 'desc' },
       include: {
         dossier: { select: { ...DOSSIER_REFERENCE_SELECT, client: true, avocatResponsable: { select: { id: true, name: true, email: true } } } },
@@ -1275,8 +1416,9 @@ export class DossiersService {
   // ============================================================
 
   async archive(id: string, userId: string) {
-    await this.findOne(id);
     const result = await this.dossierTransaction(async tx => {
+      const actor = await this.authorization.actor(userId, tx);
+      await this.authorization.assertOnVisibleDossier(actor, PERMISSIONS.DOSSIER_ARCHIVE, id, tx);
       const current = await tx.dossier.findUniqueOrThrow({ where: { id } });
       if (current.statut !== 'CLOTURE') throw new BadRequestException('Seul un dossier clôturé peut être archivé.');
       if (current.archive) return { dossier: current, changed: false };
@@ -1289,9 +1431,16 @@ export class DossiersService {
     return this.findOne(result.dossier.id, userId);
   }
 
+  /** History of ONE dossier: principal and assigned lawyers (404 when the dossier is out of the actor's scope). */
+  async assertHistoryAccess(dossierId: string, userId: string): Promise<void> {
+    const actor = await this.authorization.actor(userId);
+    await this.authorization.assertOnVisibleDossier(actor, PERMISSIONS.DOSSIER_HISTORY_READ, dossierId);
+  }
+
   async unarchive(id: string, userId: string) {
-    await this.findOne(id);
     const result = await this.dossierTransaction(async tx => {
+      const actor = await this.authorization.actor(userId, tx);
+      await this.authorization.assertOnVisibleDossier(actor, PERMISSIONS.DOSSIER_ARCHIVE, id, tx);
       const current = await tx.dossier.findUniqueOrThrow({ where: { id } });
       if (!current.archive) return { dossier: current, changed: false };
       return { dossier: await tx.dossier.update({ where: { id }, data: { archive: false, archivedAt: null } }), changed: true };

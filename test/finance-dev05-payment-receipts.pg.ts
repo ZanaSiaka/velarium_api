@@ -18,7 +18,6 @@ import { ForbiddenException } from '@nestjs/common';
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { ActivityLogService } from '../src/modules/activity-log/activity-log.service';
-import { FinancePermissionService } from '../src/modules/finance/finance-permission.service';
 import { FinanceCancellationPermissionService } from '../src/modules/finance/finance-cancellation-permission.service';
 import { FinanceCancellationService } from '../src/modules/finance/finance-cancellation.service';
 import { InvitationAuthorizationService } from '../src/modules/auth/invitations/invitation-authorization.service';
@@ -26,16 +25,18 @@ import { FacturesService } from '../src/modules/factures/factures.service';
 import { ProvisionsService } from '../src/modules/provisions/provisions.service';
 import { RecusService } from '../src/modules/recus/recus.service';
 import { FinancialDataGuard } from '../src/common/guards/financial-data.guard';
+import { authzFor } from './helpers/authz';
+import { roleUserId } from './helpers/authz';
+const acctId = () => roleUserId(prisma, 'COMPTABLE');
 
 const PARALLEL = 8;
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
-const financePermissions = new FinancePermissionService();
-const cancellationPermissions = new FinanceCancellationPermissionService(prisma, financePermissions, new InvitationAuthorizationService(prisma));
-const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions, financePermissions);
-const factures = new FacturesService(prisma, activityLog, cancellationPermissions);
-const provisions = new ProvisionsService(prisma, financePermissions, cancellationPermissions);
-const recus = new RecusService(prisma);
+const cancellationPermissions = new FinanceCancellationPermissionService(prisma, authzFor(prisma));
+const cancellations = new FinanceCancellationService(prisma, activityLog, cancellationPermissions);
+const factures = new FacturesService(prisma, activityLog, authzFor(prisma));
+const provisions = new ProvisionsService(prisma, cancellationPermissions, authzFor(prisma));
+const recus = new RecusService(prisma, authzFor(prisma));
 
 const u = { comptable: '', principal: '', juriste: '' };
 let clientId = '', bank = '';
@@ -79,7 +80,7 @@ test('PG — paiements partiel puis intégral : un reçu par paiement, numéros 
   assert.equal(r1.dateEmission.toISOString().slice(0, 10), '2026-11-20');
   assert.equal(inv.statut, 'PAYEE');
   // Invoice sheet: every payment exposes its receipt (id + numero) for consult / download / print.
-  const detail: any = await factures.findOne(id);
+  const detail: any = await factures.findOne(id, await acctId());
   const byPayment = new Map<string, any>(detail.paiements.map((p: any) => [p.id, p.mouvementFinance.recuEncaissement]));
   assert.deepEqual([byPayment.get(`invoice-payment-${k1}`).numero, byPayment.get(`invoice-payment-${k2}`).numero], [r1.numero, r2.numero]);
   assert.equal(byPayment.get(`invoice-payment-${k1}`).id, r1.id);
@@ -87,10 +88,10 @@ test('PG — paiements partiel puis intégral : un reçu par paiement, numéros 
   const log = await prisma.activityLog.findFirstOrThrow({ where: { action: 'PAIEMENT_ENREGISTRE', entityId: id }, orderBy: { createdAt: 'asc' } });
   assert.deepEqual([(log.metadata as any).recuId, (log.metadata as any).numeroRecu], [r1.id, r1.numero]);
   // Documents: label, invoice number, no cancellation mention.
-  const html = await recus.generatePrintHtml(r1.id);
+  const html = await recus.generatePrintHtml(r1.id, await acctId());
   assert.ok(html.includes('Règlement de facture') && html.includes(inv.numero) && !html.includes('ANNULÉ'));
-  assert.equal((await recus.generatePdf(r1.id)).buffer.subarray(0, 5).toString(), '%PDF-');
-  const shown: any = await recus.findOne(r1.id);
+  assert.equal((await recus.generatePdf(r1.id, await acctId())).buffer.subarray(0, 5).toString(), '%PDF-');
+  const shown: any = await recus.findOne(r1.id, await acctId());
   assert.deepEqual([shown.annule, shown.mentionAnnulation, shown.affichage], [false, null, null], 'FCFA only without a display rate');
 });
 
@@ -145,11 +146,11 @@ test('PG — conversion : taux hérité de la facture, figé, équivalent sur le
   await pay(id, 600, k1);
   const [r1] = await receiptOfKey(k1);
   assert.deepEqual([r1.deviseAffichage, r1.tauxAffichage?.toFixed(6), r1.tauxAffichageSource, r1.tauxAffichageFactureId], ['EUR', '655.957000', 'FACTURE', id]);
-  const view: any = await recus.findOne(r1.id);
+  const view: any = await recus.findOne(r1.id, await acctId());
   // 600 / 655.957 = 0.9147… → 0.91 (HALF UP) ; the TTC 1 180 would give 1.80.
   assert.equal(view.affichage.montantEquivalent, '0.91');
   assert.notEqual(view.affichage.montantEquivalent, '1.80');
-  assert.match(await recus.generatePrintHtml(r1.id), /Équivalent indicatif : 0,91 EUR/);
+  assert.match(await recus.generatePrintHtml(r1.id, await acctId()), /Équivalent indicatif : 0,91 EUR/);
   // Invoice rate corrected afterwards: issued receipt unchanged, the next receipt inherits the new rate.
   await factures.corrigerTauxAffichage(id, { deviseAffichage: 'USD', tauxAffichage: '600', motif: 'Taux du jour de règlement' } as any, u.comptable, randomUUID());
   await pay(id, 580, k2);
@@ -176,13 +177,13 @@ test('PG — annulation : le reçu est conservé, marqué annulé (fiche, PDF, H
   const receiptsBefore = await prisma.recuEncaissement.count();
   await cancellations.cancel({ cible: 'PAIEMENT', cibleId: paymentId, motif: 'Règlement saisi sur la mauvaise facture' } as any, u.comptable, randomUUID());
   assert.equal(await prisma.recuEncaissement.count(), receiptsBefore, 'cancellation issues no receipt and deletes none');
-  const shown: any = await recus.findOne(receipt.id);
+  const shown: any = await recus.findOne(receipt.id, await acctId());
   assert.equal(shown.annule, true);
   assert.match(shown.mentionAnnulation, /^ANNULÉ le \d{2}\/\d{2}\/\d{4} par contre-passation/);
   assert.equal(shown.montantExact, '500.00');
-  assert.ok((await recus.generatePrintHtml(receipt.id)).includes('ANNULÉ le'));
-  assert.equal((await recus.generatePdf(receipt.id)).buffer.subarray(0, 5).toString(), '%PDF-');
-  const detail: any = await factures.findOne(id);
+  assert.ok((await recus.generatePrintHtml(receipt.id, await acctId())).includes('ANNULÉ le'));
+  assert.equal((await recus.generatePdf(receipt.id, await acctId())).buffer.subarray(0, 5).toString(), '%PDF-');
+  const detail: any = await factures.findOne(id, await acctId());
   const row = detail.paiements.find((p: any) => p.id === paymentId);
   assert.deepEqual([row.annule, row.mouvementFinance.recuEncaissement.id], [true, receipt.id]);
   // Legacy payment (recorded before DEV-05: movement + payment, no receipt): still cancellable, no receipt created.
@@ -193,7 +194,7 @@ test('PG — annulation : le reçu est conservé, marqué annulé (fiche, PDF, H
     await tx.mouvementFinance.create({ data: { id: legacyId, type: 'ENTREE', montant: '300.00', categorie: 'PAIEMENT_FACTURE', source: 'PAIEMENT_FACTURE', caisseId: bank, moyenPaiement: 'VIREMENT', userId: u.comptable, dossierId: inv.dossierId, date: new Date('2026-10-01') } });
     await tx.paiement.create({ data: { id: legacyId, factureId: legacyInvoice, montant: '300.00', datePaiement: new Date('2026-10-01'), moyenPaiement: 'VIREMENT', mouvementFinanceId: legacyId } });
   });
-  const legacyView: any = await factures.findOne(legacyInvoice);
+  const legacyView: any = await factures.findOne(legacyInvoice, await acctId());
   assert.equal(legacyView.paiements[0].mouvementFinance.recuEncaissement, null, 'no retroactive receipt');
   const count = await prisma.recuEncaissement.count();
   await cancellations.cancel({ cible: 'PAIEMENT', cibleId: legacyId, motif: 'Règlement saisi sur la mauvaise facture' } as any, u.comptable, randomUUID());
@@ -217,19 +218,19 @@ test('PG — provisions : l’imputation d’une provision sur une facture n’�
 });
 
 test('PG — confidentialité : routes reçus sous garde financière, reçu limité au client et au dossier de la facture, aucune donnée d’un autre dossier', async () => {
-  const guard = new FinancialDataGuard(prisma, financePermissions);
+  const guard = new FinancialDataGuard(authzFor(prisma));
   const context = (userId: string) => ({ switchToHttp: () => ({ getRequest: () => ({ user: { id: userId } }), getResponse: () => ({ setHeader() {} }) }) }) as any;
   await assert.rejects(guard.canActivate(context(u.juriste)), ForbiddenException);
   assert.equal(await guard.canActivate(context(u.comptable)), true);
-  for (const file of ['src/modules/recus/recus.controller.ts', 'src/modules/factures/factures.controller.ts'])
-    assert.match(readFileSync(file, 'utf8'), /FinancialDataGuard/, file);
+  assert.match(readFileSync('src/modules/recus/recus.controller.ts', 'utf8'), /FinancialReceiptGuard/); // PERM-03.3
+  assert.match(readFileSync('src/modules/factures/factures.controller.ts', 'utf8'), /FinancialDataGuard/);
   const other = await prisma.client.create({ data: { nom: 'Autre client secret' } });
   const otherDossier = await prisma.dossier.create({ data: { reference: 'D05-SECRET-9', clientId: other.id, avocatResponsableId: u.principal, natureAffaire: 'Secret', typeDossier: 'CIVIL' } });
   const id = await newInvoice();
   const key = randomUUID();
   await pay(id, 250, key);
   const [receipt] = await receiptOfKey(key);
-  const html = await recus.generatePrintHtml(receipt.id);
+  const html = await recus.generatePrintHtml(receipt.id, await acctId());
   assert.ok(!html.includes('Autre client secret') && !html.includes(otherDossier.reference));
   assert.equal(receipt.dossierId, (await prisma.facture.findUniqueOrThrow({ where: { id } })).dossierId);
   assert.ok(html.includes('Client DEV-05'));

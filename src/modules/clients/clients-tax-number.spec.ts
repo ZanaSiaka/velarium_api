@@ -1,4 +1,6 @@
-﻿import { BadRequestException } from '@nestjs/common';
+﻿import { beforeEach, describe, expect, it, jest } from '../../../test/helpers/spec';
+import { specAuthorization } from '../../../test/helpers/spec-authorization';
+import { BadRequestException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { ClientsService } from './clients.service';
@@ -6,8 +8,6 @@ import { CreateClientDto } from './dto/create-client.dto';
 import { UpdateClientDto } from './dto/update-client.dto';
 import type { Prisma } from '../../../generated/prisma/client';
 
-jest.mock('../../prisma/prisma.service', () => ({ PrismaService: class {} }));
-jest.mock('../../../generated/prisma/client', () => jest.requireActual('../../../generated/prisma/enums'));
 
 describe('Client optional enterprise tax number contract', () => {
   let service: ClientsService;
@@ -18,7 +18,8 @@ describe('Client optional enterprise tax number contract', () => {
     current = { id: 'client', type: 'ENTREPRISE', nom: 'Cabinet', numeroContribuable: 'OLD' };
     create = jest.fn(async ({ data }) => ({ id: 'new', ...data }));
     update = jest.fn(async ({ data }) => ({ ...current, ...Object.fromEntries(Object.entries(data).filter(([, v]) => v !== undefined)) }));
-    service = new ClientsService({ client: { create, update } } as any, { log: jest.fn() } as any);
+    const db = { client: { create, update, findFirst: jest.fn(async () => ({ id: 'client' })), findUniqueOrThrow: jest.fn(async () => current) }, user: { findUnique: jest.fn(async () => ({ id: 'user', role: 'AVOCAT', active: true })) } };
+    service = new ClientsService(db as any, { log: jest.fn() } as any, specAuthorization(db, 'user'));
     jest.spyOn(service, 'findOne').mockImplementation(async () => current);
   });
   it('persists a trimmed optional number using the Prisma contract', async () => {
@@ -33,29 +34,29 @@ describe('Client optional enterprise tax number contract', () => {
     expect(create).not.toHaveBeenCalled();
   });
   it('preserves omitted numbers on PATCH', async () => {
-    expect(await service.update('client', { notes: 'Note' })).toMatchObject({ numeroContribuable: 'OLD' });
+    expect(await service.update('client', { notes: 'Note' }, 'user')).toMatchObject({ numeroContribuable: 'OLD' });
     expect(update.mock.calls[0][0].data.numeroContribuable).toBeUndefined();
   });
   it.each([null, '', '   '])('explicitly clears a supplied empty number %p', async (value) => {
-    expect(await service.update('client', { numeroContribuable: value })).toMatchObject({ numeroContribuable: null });
+    expect(await service.update('client', { numeroContribuable: value }, 'user')).toMatchObject({ numeroContribuable: null });
   });
   it('updates the number independently of other fields', async () => {
-    expect(await service.update('client', { numeroContribuable: ' NEW ' })).toMatchObject({ numeroContribuable: 'NEW' });
+    expect(await service.update('client', { numeroContribuable: ' NEW ' }, 'user')).toMatchObject({ numeroContribuable: 'NEW' });
   });
   it('requires explicit clearing when changing enterprise to private individual', async () => {
-    await expect(service.update('client', { type: 'PARTICULIER' })).rejects.toThrow(BadRequestException);
+    await expect(service.update('client', { type: 'PARTICULIER' }, 'user')).rejects.toThrow(BadRequestException);
     expect(update).not.toHaveBeenCalled();
-    expect(await service.update('client', { type: 'PARTICULIER', numeroContribuable: null })).toMatchObject({ type: 'PARTICULIER', numeroContribuable: null });
+    expect(await service.update('client', { type: 'PARTICULIER', numeroContribuable: null }, 'user')).toMatchObject({ type: 'PARTICULIER', numeroContribuable: null });
   });
   it('checks the persisted client type when the type is omitted', async () => {
     current.type = 'PARTICULIER';
     current.numeroContribuable = null;
-    await expect(service.update('client', { numeroContribuable: '123' })).rejects.toThrow(BadRequestException);
+    await expect(service.update('client', { numeroContribuable: '123' }, 'user')).rejects.toThrow(BadRequestException);
   });
   it('allows assigning the enterprise type and number together', async () => {
     current.type = 'PARTICULIER';
     current.numeroContribuable = null;
-    expect(await service.update('client', { type: 'ENTREPRISE', numeroContribuable: 'NEW' })).toMatchObject({ type: 'ENTREPRISE', numeroContribuable: 'NEW' });
+    expect(await service.update('client', { type: 'ENTREPRISE', numeroContribuable: 'NEW' }, 'user')).toMatchObject({ type: 'ENTREPRISE', numeroContribuable: 'NEW' });
   });
   it('retains the number in HTTP DTO validation and rejects invalid types', async () => {
     const dto = plainToInstance(CreateClientDto, { type: 'ENTREPRISE', nom: 'Nom', numeroContribuable: '123' });

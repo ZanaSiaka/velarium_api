@@ -2,8 +2,6 @@ import { Body, Controller, Post, UploadedFile, UseInterceptors } from '@nestjs/c
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiConsumes, ApiTags } from '@nestjs/swagger';
 import { Equals, IsString, MaxLength, MinLength } from 'class-validator';
-import { Role } from '../../../../generated/prisma/client';
-import { Roles } from '../../../common/decorators/roles.decorator';
 import { CurrentUser, CurrentUserPayload } from '../../../common/decorators/current-user.decorator';
 import { ClientImportService } from './client-import.service';
 import { IMPORT_LIMITS, ImportUpload } from './client-workbook';
@@ -23,7 +21,6 @@ const uploadOptions = { limits: { fileSize: IMPORT_LIMITS.bytes, files: 1, field
 @ApiTags('clients')
 @ApiBearerAuth()
 @Controller('clients/import')
-@Roles(Role.AVOCAT)
 export class ClientImportController {
   constructor(private readonly imports: ClientImportService) {}
 

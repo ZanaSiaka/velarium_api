@@ -20,6 +20,7 @@ import { S3Service } from '../src/common/s3/s3.service';
 import { UserContractsService, CONTRACT_MAX_BYTES } from '../src/modules/users/user-contracts.service';
 import { signUploadClaim, UPLOAD_CLAIM_TTL_MS } from '../src/common/storage/direct-upload';
 
+import { authzFor } from './helpers/authz';
 const prisma = new PrismaService();
 const activityLog = new ActivityLogService(prisma);
 const authorization = new InvitationAuthorizationService(prisma);
@@ -43,7 +44,7 @@ const fakeS3 = {
   async deleteUserContractTmp(key: string) { objects.delete(key); },
   async claimUserContractMarker(marker: string) { if (markers.has(marker)) return false; markers.add(marker); return true; },
 };
-const contracts = new UserContractsService(prisma, fakeS3 as unknown as S3Service, activityLog, authorization);
+const contracts = new UserContractsService(prisma, fakeS3 as unknown as S3Service, activityLog, authzFor(prisma));
 
 /** What the signed PUT allows the browser: the announced key and size only, never overwriting (If-None-Match). */
 function browserPut(uploadUrl: string, bytes: Buffer): void {
@@ -204,5 +205,8 @@ test('PG — doublon et permissions : fichier déjà importé refusé et supprim
     assert.equal(await code(contracts.confirmUpload(actor, u.second, { uploadToken: p1.uploadToken })), actor ? 403 : 401);
   }
   assert.equal(await code(contracts.prepareUpload(u.principal, 'inconnu', { intitule: 'Contrat X', taille: 1000 })), 404);
-  assert.deepEqual([...(await counts()), presigned.length], before, 'aucune URL signée, aucun objet, aucun marqueur');
+  const after = [...(await counts()), presigned.length];
+  // PERM-03.4: refusals are journalled (ACCES_REFUSE) — the journal alone grows; no signed URL, no object, no marker.
+  assert.ok(after[1] > before[1], 'les refus sont journalisés');
+  assert.deepEqual(after.filter((_, i) => i !== 1), before.filter((_, i) => i !== 1), 'aucune URL signée, aucun objet, aucun marqueur');
 });
